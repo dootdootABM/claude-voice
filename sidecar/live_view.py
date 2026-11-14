@@ -30,7 +30,7 @@ from textual.widgets import Static
 import cvlog
 import live
 import show_output
-from show_output import MiniOrb, OutputApp, Renderer, block_widget, gradient, tree
+from show_output import MiniOrb, OutputApp, Renderer, block_widget, gradient, show, text_key, tree
 
 PREVIEW_LINES = 3  # lines of a tool's output shown before it is expanded
 EXPANDED_LINES = 400
@@ -484,7 +484,8 @@ class ToolBlock(Vertical):
         yield self.head
 
     def paint(self, blink_on=True):
-        self.head.update(render_tool_line(self.ev, self.pal, self.state, self.verdict, self.cwd, blink_on=blink_on))
+        head = render_tool_line(self.ev, self.pal, self.state, self.verdict, self.cwd, blink_on=blink_on)
+        show(self.head, head, text_key(head))
 
     def finish(self, state):
         if self.state == "running":
@@ -597,8 +598,9 @@ class SubAgent(Vertical):
         head.append(self.agent, style=f"bold {p.hex('foreground')}")
         if self.description:
             head.append(f"({self.description})", style=p.hex("foreground"))
-        self.head.update(head)
-        self.steps.display = self.expanded
+        show(self.head, head, text_key(head))
+        if self.steps.display != self.expanded:
+            self.steps.display = self.expanded
         rows = []
         gutter = p.hex("accent") if self.cursor else p.hex("dim")
         if self.running and not self.expanded:
@@ -639,7 +641,7 @@ class SubAgent(Vertical):
             t.append("  ⎿  " if i == 0 else "     ", style=gutter)
             t.append_text(r)
             out.append(t)
-        self.preview.update(Group(*out))
+        show(self.preview, Group(*out), tuple(map(text_key, out)))
 
     def toggle(self):
         if self.expandable:
@@ -919,6 +921,7 @@ class LiveApp(OutputApp):
 
     def reset_state(self):
         self.offset = 0
+        self.log_key = ()  # the log file as last read (log_stat); () = not read yet, so the next poll reads
         self.running = False
         self.closed = False
         self.round_t0 = 0.0
@@ -971,11 +974,22 @@ class LiveApp(OutputApp):
         self.pinned = None
         await self.poll()
 
+    def log_stat(self):
+        """What changes when the log does: (inode, mtime, size); None while there is no file."""
+        try:
+            st = os.stat(live.path_for(self.key))
+        except OSError:
+            return None
+        return st.st_ino, st.st_mtime_ns, st.st_size
+
     async def poll(self):
         if self._busy:
             return
         self._busy = True
         try:
+            key = self.log_stat()  # taken before the read: what is written in between is read again next time
+            if key == self.log_key:
+                return  # the file is as we left it: nothing to read
             events, new = live.read_from(self.key, self.offset)
             if new < self.offset:  # the file was reset: start over
                 await self.close_focus()
@@ -983,7 +997,7 @@ class LiveApp(OutputApp):
                 self.reset_state()
                 self.flow = Flow(self, self.query_one("#body"))
                 self.pinned = None
-            self.offset = new
+            self.offset, self.log_key = new, key  # together, and before the drawing: a rebuild resets both
             for ev in events:
                 try:
                     await self.apply(ev)
@@ -1082,15 +1096,18 @@ class LiveApp(OutputApp):
                 b.paint(blink_on)
             for s in flow.workers():
                 s.paint(blink_on)
-        spin = self.query_one("#spin", Static)
-        spin.update(spinner_line(self.verb, time.time() - self.round_t0, self.tokens, self.step, p)
-                    if self.running else "")
+        # each of these only when what it shows has changed (show): an idle window then draws nothing at all
+        spin = spinner_line(self.verb, time.time() - self.round_t0, self.tokens, self.step, p) if self.running else ""
+        show(self.query_one("#spin", Static), spin, text_key(spin) if self.running else "")
         workers = self.flow.workers() if self.flow else []
         panel = self.query_one("#workers", Static)
-        panel.display = bool(workers)
+        if panel.display != bool(workers):
+            panel.display = bool(workers)
         if workers:
-            panel.update(Group(*(self.worker_line(s) for s in workers)))
-        self.query_one("#titles", Static).update(Group(Text(), *self.titles(workers)))
+            lines = [self.worker_line(s) for s in workers]
+            show(panel, Group(*lines), tuple(map(text_key, lines)))
+        titles = self.titles(workers)
+        show(self.query_one("#titles", Static), Group(Text(), *titles), tuple(map(text_key, titles)))
         cur = self.cursor_widget()
         for w in self.expandables:
             w.set_cursor(w is cur)
@@ -1152,7 +1169,7 @@ class LiveApp(OutputApp):
         gap = max(1, self.size.width - 4 - bar.cell_len - hint.cell_len)
         line = Text.assemble(bar, " " * gap, hint) if gap > 1 else bar
         line.no_wrap, line.overflow = True, "ellipsis"
-        self.query_one("#foot", Static).update(line)
+        show(self.query_one("#foot", Static), line, text_key(line))
 
     # ---- the cursor ---------------------------------------------------------------------------------------------
     def visible_expandables(self):

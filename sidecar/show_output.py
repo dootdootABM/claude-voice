@@ -300,17 +300,41 @@ class MiniOrb(Widget):
     """cv's orb, small, breathing: the same renderer as the main window."""
 
     DEFAULT_CSS = "MiniOrb { width: 8; height: 3; }"
+    FPS = 4
 
     def __init__(self, pal, **kw):
         super().__init__(**kw)
         self.pal, self.t0 = pal, time.monotonic()
+        self.last_key = self.last_colors = None
+        self.text = Text()
 
     def on_mount(self):
-        self.set_interval(1 / 12, self.refresh)
+        self.draw()  # the first frame now, not a blank one until the first tick
+        self.set_interval(1 / self.FPS, self.tick)
 
-    def render(self):
+    def on_resize(self):
+        self.draw()
+
+    def tick(self):
+        if self.app.app_focus or self.pal.t.colors != self.last_colors:  # an unfocused window's orb rests
+            self.draw()
+
+    def draw(self):
+        self.last_colors = dict(self.pal.t.colors)
         bits, rgb = orb.render_arrays("listening", 0.0, time.monotonic() - self.t0, self.size.width or 8,
                                       self.size.height or 3, self.pal.t.colors)
+        key = hash((bits.shape, bits.tobytes(), rgb.tobytes()))
+        if key == self.last_key:
+            return  # nothing moved: skip the repaint entirely
+        self.last_key = key
+        self.text = self._to_text(bits, rgb)
+        self.refresh()
+
+    def render(self):
+        return self.text
+
+    @staticmethod
+    def _to_text(bits, rgb):
         out = Text()
         for y in range(bits.shape[0]):
             for x in range(bits.shape[1]):
@@ -319,6 +343,19 @@ class MiniOrb(Widget):
             if y < bits.shape[0] - 1:
                 out.append("\n")
         return out
+
+
+def text_key(t):
+    """What a Text draws as, to compare two of them (== on a Text ignores its base style and how it wraps)."""
+    return t.plain, t.style, tuple(t.spans), t.no_wrap, t.overflow, t.justify, t.end
+
+
+def show(widget, renderable, key):
+    """widget.update(renderable), unless it already shows that: an update lays the window out and repaints it, which
+    is most of an idle window's work. `key` is what the renderable draws as (text_key: text, colours, wrapping)."""
+    if getattr(widget, "shown_key", None) != key:
+        widget.shown_key = key
+        widget.update(renderable)
 
 
 class Block(Static):
@@ -667,7 +704,7 @@ class OutputApp(App):
         gap = max(1, self.size.width - 4 - bar.cell_len - hint.cell_len)
         line = Text.assemble(bar, " " * gap, hint) if gap > 1 else bar
         line.no_wrap, line.overflow = True, "ellipsis"
-        self.query_one("#foot", Static).update(line)
+        show(self.query_one("#foot", Static), line, text_key(line))
 
     def hint(self):
         wide = any(w.max_scroll_x for w in self.query(Wide))
