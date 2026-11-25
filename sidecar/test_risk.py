@@ -268,3 +268,65 @@ def test_windows_sensitive_paths():
 def test_windows_style_edit():
     check("risk: write to C:\\Windows asks (sensitive)", edit(r"C:\Windows\System32\x.dll") == "it changes a sensitive system or key file")
     check("risk: write to Program Files via Edit asks", edit(r"C:\Program Files\x\a.txt", "Edit") == "it changes a sensitive system or key file")
+
+
+# ---- scratch deletes: $TMPDIR, variables set in the same command, cache folders, and dd as a word
+@pytest.mark.linux_only
+def test_scratch_deletes(monkeypatch):
+    monkeypatch.setenv("TMPDIR", "/home/u/tmp")
+    monkeypatch.setenv("HOME", "/home/u")
+    ALLOW = [
+        "rm -rf /home/u/tmp/build.x1",
+        "rm -rf ~/tmp/claude-1000/scratch/a",
+        'B=/home/u/tmp/b.XSOe; make; rm -rf "$B"; ls',
+        "mkdir -p ~/tmp; T=$(mktemp -d ~/tmp/rev.XXXX); cp -a src/. $T/; rm -rf $T/recipes",
+        "D=$(mktemp -d); python3 x.py $D/t.pyc; rm -rf $D",
+        'P="$(mktemp -d /tmp/pyc.XXXX)"; rm -rf "${P}"',
+        "cd ~/track && sha256sum -c sums.txt; ls; P=$(mktemp -d /tmp/pyc.XXXX); rm -rf $P",
+        "export TRACK_DIR=/home/u/tmp/rev2.U; t=\"python3 x.py\"\nrm -f $TRACK_DIR/purchases.csv\n$t bought",
+        "T=/home/u/tmp/a; rm -rf $T/*",  # a literal value is always set, so a glob under it stays in scratch
+        "rm -rf ~/.claude/skills/track/scripts/__pycache__",
+        "rm -rf proj/.pytest_cache __pycache__",
+        "for dd in 2026-11-24 2026-11-23; do run --date $dd | grep x; done",
+    ]
+    for c in ALLOW:
+        check(f"scratch delete allowed: {c!r}", bash(c) is None, str(bash(c)))
+    ASK = [
+        "rm -rf ~/tmp",  # the scratch folder itself
+        "rm -rf /home/u/tmp/../x",
+        "rm -rf ~/tmpx/a",
+        'rm -rf "$B"',  # never set here
+        'rm -rf "$B"; B=/tmp/x',  # set only after the delete
+        "B=/tmp/x; B=/; rm -rf $B",  # set twice
+        "true && B=/tmp/x; rm -rf $B",  # conditional assignment
+        "false || B=/tmp/x; rm -rf $B",
+        "f(){ B=/tmp/x; }; rm -rf $B",  # in a function
+        "for x in; do\nB=/tmp/x\ndone; rm -rf $B/*",  # in a loop that may not run
+        "if false; then\nB=/tmp/x\nfi; rm -rf $B",
+        "(B=/tmp/x); rm -rf $B",  # in a subshell
+        'echo "a;\nB=/tmp/x"; rm -rf $B',  # inside a quote
+        "B=/tmp/x cmd; rm -rf $B",  # only an env prefix for cmd
+        "B=$HOME/x; rm -rf $B",  # a value that isn't plain text
+        "for B in /tmp/x /; do :; done; B=/tmp/x; rm -rf $B",
+        "D=$(mktemp -d); rm -rf $D/*",  # if mktemp failed, this is /*
+        "D=$(mktemp -d ~/x.XXXX); rm -rf $D",  # mktemp outside scratch
+        "D=$(mktemp -d x.XXXX); rm -rf $D",  # relative to the cwd
+        "rm -rf ~/proj/__pycache__/",  # trailing slash follows a symlink
+        "rm -rf __pycache__/../..",
+        "rm -rf ~/x/__pycache__*",
+        "rm -rf ~/x/pycache",
+    ]
+    for c in ASK:
+        check(f"still asks: {c!r}", bash(c) == FORCED, str(bash(c)))
+    check("dd with of= still asks", bash("dd bs=4M of=/dev/sda < img") == DISK)
+    check("redirect onto a disk asks", bash("cat img > /dev/nvme0n1") == DISK)
+    check("redirect to /dev/null is fine", bash("make > /dev/null 2>&1") is None)
+
+
+def test_scratch_dirs_trust_only_a_dedicated_tmpdir():
+    sd = agents.posix_scratch_dirs
+    check("/tmp always", sd({}) == ["/tmp"])
+    check("own TMPDIR trusted", sd({"TMPDIR": "/home/u/tmp", "HOME": "/home/u"}) == ["/tmp", "/home/u/tmp"])
+    for bad in ("/", "/home", "/home/u", "/home/u/", "/etc", "/usr", "/var", "relative/tmp", "/home/u/tmp/../.."):
+        check(f"TMPDIR {bad!r} not trusted", sd({"TMPDIR": bad, "HOME": "/home/u"}) == ["/tmp"], str(sd({"TMPDIR": bad})))
+    check("_tmp_only takes given dirs", agents._tmp_only(["/s/a"], scratch=["/s"]) and not agents._tmp_only(["/s"], scratch=["/s"]))

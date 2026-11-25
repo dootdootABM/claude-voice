@@ -203,7 +203,9 @@ RISKY_COMMANDS = [
     (r"\bsystemctl\b[^;&|]*\b(enable|disable|start|stop|restart|mask|daemon-reload)\b|\bloginctl\b",
      "it changes system services"),
     (r"\b(curl|wget)\b[^|;&]*\|\s*(ba|z)?sh\b", "it runs a downloaded script"),
-    (r"\b(dd|mkfs\S*|fdisk|parted|wipefs|shutdown|reboot|poweroff)\b", "it's a disk or power command"),
+    # dd only with an if=/of= operand, so a shell variable or loop word named dd (`for dd in ...; $dd`) isn't one
+    (r"(?<![\w$./-])dd\s+[^;&|\n]*\b(if|of)=|\b(mkfs\S*|fdisk|parted|wipefs|shutdown|reboot|poweroff)\b"
+     r"|>\s*/dev/(sd|hd|vd|xvd|nvme|mmcblk|disk|dm-|mapper/|loop)", "it's a disk or power command"),
     (r"\bchmod\s+-R|\bchown\s+-R|>\s*/(etc|usr|boot)/", "it changes system files or permissions"),
 ]
 # Windows (cmd and PowerShell) counterparts, matched case-insensitively and on any host: a model can emit them
@@ -264,19 +266,37 @@ def _win_sensitive(path, env=None, state_dir=STATE_DIR):
     return any(_win_under(p, _win_norm(d)) for d in dirs)
 
 
-def _tmp_only(paths, tempdir=None, win=False):
-    """Every path is scratch space: under /tmp/ (POSIX), or on Windows under the system temp dir (case-insensitive,
-    boundary-safe); never with `..`. `win`/`tempdir` let the Windows form run on any host. The temp dir is only
-    trusted on Windows hosts (or when asked for), so a Linux $TMPDIR changes nothing."""
+def posix_scratch_dirs(env=None):
+    """POSIX scratch folders: /tmp, plus $TMPDIR when it's a folder of its own (absolute, and not /, home, an
+    ancestor of home or a system folder). mktemp and Claude Code's scratchpad both live under $TMPDIR."""
+    env = os.environ if env is None else env
+    dirs = ["/tmp"]
+    t = env.get("TMPDIR", "")
+    if t.startswith("/") and ".." not in t:
+        t = os.path.normpath(t)
+        home = os.path.normpath(env.get("HOME") or os.path.expanduser("~"))
+        if (t not in ("/", "/home", "/root", "/etc", "/usr", "/boot", "/var", "/tmp")
+                and not (home + "/").startswith(t + "/")):
+            dirs.append(t)
+    return dirs
+
+
+def _tmp_only(paths, tempdir=None, win=False, scratch=None):
+    """Every path is scratch space: strictly under /tmp/ or a dedicated $TMPDIR (POSIX, posix_scratch_dirs), or on
+    Windows under the system temp dir (case-insensitive, boundary-safe); never with `..`. `win`/`tempdir` let the
+    Windows form run on any host; `scratch` replaces the POSIX folders (tests)."""
     winmode = win or os.name == "nt"
     if tempdir is None and winmode:
         tempdir = tempfile.gettempdir()
+    scratch = posix_scratch_dirs() if scratch is None else scratch
 
     def ok(p):
         if ".." in p:
             return False
-        if not win and p.startswith("/tmp/"):
-            return True
+        if not win:
+            q = os.path.expanduser(p) if p.startswith("~/") else p
+            if any(q.startswith(d.rstrip("/") + "/") and len(q) > len(d.rstrip("/")) + 1 for d in scratch):
+                return True
         return winmode and bool(tempdir) and _win_norm(p) != _win_norm(tempdir) \
             and _win_under(_win_norm(p), _win_norm(tempdir))
     return bool(paths) and all(ok(p) for p in paths)
@@ -335,6 +355,90 @@ def _win_delete(cmd, rest, project_dir, tempdir):
     return "it deletes files outside the project"
 
 
+# A shell variable set earlier in the same command, so `T=$(mktemp -d); ...; rm -rf "$T"` can be judged by its value.
+# Only an unconditional top-level statement counts: at the start or after `;`/newline (not after && || | &), not in a
+# loop, function, if, subshell, quote or heredoc, and the name assigned nowhere else in the command.
+_ASSIGN = re.compile(r"(?:^|(?<=[;\n]))[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)="
+                     r"(\"?\$\(\s*mktemp\b[^()$`;&|<>\n\"]*\)\"?|\"[^\"$`\\\n]*\"|'[^'\n]*'|[^\s;&|<>()$`\"'\\]+)"
+                     r"(?=[ \t]*(?:[;\n]|$))")
+_NESTED = re.compile(r"[{}()`]|<<|\\\n|\b(do|done|then|fi|if|elif|else|case|esac|while|until|for|function|select)\b")
+CACHE_DIRS = ("__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache")
+
+
+def _mktemp_path(args):
+    """Where `mktemp ARGS` creates its file or folder (a path with its XXXX left in), as GNU mktemp decides."""
+    try:
+        tok = shlex.split(args)
+    except ValueError:
+        return None
+    tmp = os.environ.get("TMPDIR") or "/tmp"
+    base, template, i = None, None, 0
+    while i < len(tok):
+        a = tok[i]
+        if a in ("-p", "--tmpdir") and i + 1 < len(tok) and not tok[i + 1].startswith("-"):
+            base, i = tok[i + 1], i + 1
+        elif a.startswith("--tmpdir="):
+            base = a.split("=", 1)[1] or tmp
+        elif a in ("-t", "--tmpdir"):
+            base = base or tmp
+        elif not a.startswith("-"):
+            template = a
+        i += 1
+    if template is None:
+        return os.path.join(base or tmp, "tmp.XXXXXXXXXX")
+    template = os.path.expanduser(template)
+    if "/" in template:
+        return template
+    return os.path.join(base, template) if base else template  # no folder given: relative to the cwd
+
+
+def _shell_vars(cmd):
+    """name → (offset, value, from_mktemp) for the variables cmd sets in a way that can be relied on (see _ASSIGN)."""
+    out = {}
+    for m in _ASSIGN.finditer(cmd):
+        name, val = m.group(1), m.group(2)
+        prefix = cmd[:m.start()]
+        if _NESTED.search(prefix) or prefix.count('"') % 2 or prefix.count("'") % 2:
+            continue
+        others = re.findall(rf"(?<![\w$-]){name}\+?=|\b(for|read|unset|local|declare|typeset|readonly|mapfile|readarray"
+                            rf"|getopts)\b[^;&|\n]*(?<![\w$-]){name}\b", cmd)
+        if len(others) != 1:
+            continue
+        mk = re.fullmatch(r"\"?\$\(\s*mktemp\b([^)]*)\)\"?", val)
+        if mk:
+            path = _mktemp_path(mk.group(1))
+        else:
+            path = val[1:-1] if val[:1] in "\"'" else val
+            path = os.path.expanduser(path) if path.startswith("~/") else path
+        if path:
+            out[name] = (m.end(), path, bool(mk))
+    return out
+
+
+def _resolve(arg, svars, at):
+    """arg with $NAME / ${NAME} of a variable set before offset `at` put in; unchanged when any part can't be known.
+    A mktemp variable is only taken as `$D` or `$D/<plain path>`: if mktemp failed it is empty, and `$D/*` is `/*`."""
+    m = re.fullmatch(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))(/.*)?", arg)
+    if not m:
+        return arg
+    name, rest = m.group(1) or m.group(2), m.group(3) or ""
+    v = svars.get(name)
+    if not v or v[0] > at or "$" in rest or (v[2] and re.search(r"[*?\[]", rest)):
+        return arg
+    return v[1] + rest
+
+
+def _cache_dir(p):
+    """A Python tool's cache folder (`x/__pycache__`), which is rebuilt on its own: deleting it is never a loss. The
+    name must be the last part, with no trailing slash (which would follow a symlink), `..`, glob or variable."""
+    return (".." not in p and not re.search(r"[*?\[$`]", p)
+            and any(p == c or p.endswith("/" + c) for c in CACHE_DIRS))
+
+
+def _scratch(paths):
+    return bool(paths) and all(_tmp_only([p]) or _cache_dir(p) for p in paths)
+
+
 def deletes(cmd, project_dir=None, tempdir=None):
     """Why a shell command deletes files in a way that needs a yes, or None. Recursive/forced `rm` (flags in any
     position), `git rm`, `find -delete` and deletes from Python count; deleting only under /tmp (scratch files a
@@ -350,7 +454,10 @@ def deletes(cmd, project_dir=None, tempdir=None):
             rest = seg[m.end():].split("}")[0].strip().rstrip(")}").strip()
             if why := _win_delete(m.group(1), rest, project_dir, tempdir):
                 return why
+    svars = _shell_vars(cmd)
+    pos = 0
     for seg in re.split(r"&&|\|\||[;|\n]", cmd):
+        at, pos = cmd.find(seg, pos), cmd.find(seg, pos) + len(seg)  # where the segment starts, for _resolve
         try:
             tok = shlex.split(seg, comments=True)
         except ValueError:
@@ -359,20 +466,20 @@ def deletes(cmd, project_dir=None, tempdir=None):
             git = t == "rm" and i > 0 and tok[i - 1] == "git"
             if t == "find" and "-delete" in tok[i:]:
                 roots = [x for x in tok[i + 1:] if not x.startswith("-")][:1]
-                if not _tmp_only(roots):
+                if not _tmp_only([_resolve(r, svars, at) for r in roots]):
                     return "it deletes files (find -delete)"
             if t not in ("rm", "rmdir") or (t == "rmdir" and not git):
                 continue
             args = tok[i + 1:]
             opts = [a for a in args if a.startswith("-")]
-            targets = [a for a in args if not a.startswith("-")]
+            targets = [_resolve(a, svars, at) for a in args if not a.startswith("-")]
             if git:
                 if "--cached" not in opts and not _tmp_only(targets):
                     return "it deletes files from the project (git rm)"
                 continue
             forced = any(o in ("--recursive", "--force") or (not o.startswith("--") and re.search(r"[rRf]", o))
                          for o in opts)
-            if forced and not _tmp_only(targets):
+            if forced and not _scratch(targets):
                 return "it deletes files recursively or forcibly"
     return None
 

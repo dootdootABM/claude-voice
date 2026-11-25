@@ -73,6 +73,9 @@ The mode you pick is kept across restarts.
 | accept edits | Also file edits, and quick tasks skip the plan. Other commands still ask. |
 | auto | Everything. A checker approves risky steps that clearly fit the request (packages, services, stopping processes, files outside the project, deletes inside it). `sudo`, `git push` or history rewrites, deletes outside the project, disk/power commands, publishing, restarting cv, and job plans always ask. |
 
+Deleting scratch files never counts as risky: anything under `/tmp` or your own `$TMPDIR` (also through a variable the
+same command set, like `D=$(mktemp -d); …; rm -rf "$D"`), and Python cache folders such as `__pycache__`.
+
 **Push to talk:** set `input.mode: push_to_talk` in the config, then hold `v`. For a global hotkey, bind
 `cv ptt down` / `cv ptt up` (or `cv ptt toggle`) in your hotkey tool.
 
