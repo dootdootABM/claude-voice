@@ -8,6 +8,8 @@ import json
 import os
 import types
 
+import pytest
+
 import agents
 import orchestrator
 
@@ -83,6 +85,19 @@ def test_auto_mode_always_asks_for_the_hard_list():
                  ("Bash", {"command": "reboot"}), ("Read", {"file_path": os.path.expanduser("~/.ssh/id_ed25519")})):
         assert decide(b, *step) == "ask", step
     assert not b.checked
+
+
+@pytest.mark.linux_only
+def test_scratch_deletes_in_auto_mode(monkeypatch):
+    monkeypatch.setenv("TMPDIR", "/home/u/tmp")
+    b = backend("auto")
+    assert decide(b, "Bash", {"command": "cd /tmp && T=/home/u/tmp/f.1; make; rm -rf \"$T\""}) == "allow"
+    assert not b.checked and not b.asked  # provably scratch: no check, no question
+    assert decide(b, "Bash", {"command": "T=$(cat ~/tmp/cur); rm -rf \"$T\""}) == "allow"
+    assert b.checked == [agents.SCRATCH_MAYBE] and not b.asked  # looks like scratch: the checker decides
+    b.checker_says = False
+    assert decide(b, "Bash", {"command": "T=$(cat ~/tmp/cur); rm -rf \"$T\""}) == "ask"
+    assert decide(backend("ask"), "Bash", {"command": "rm -rf /tmp/x"}) == "ask"  # ask mode still asks for commands
 
 
 def test_request_that_names_the_risk_still_goes_ahead():

@@ -25,6 +25,7 @@ import config
 import cvlog
 import live
 import platform_util
+import scratch
 from audio import SentenceSplitter
 from projects import find_projects, named_project
 import sessions
@@ -355,96 +356,16 @@ def _win_delete(cmd, rest, project_dir, tempdir):
     return "it deletes files outside the project"
 
 
-# A shell variable set earlier in the same command, so `T=$(mktemp -d); ...; rm -rf "$T"` can be judged by its value.
-# Only an unconditional top-level statement counts: at the start or after `;`/newline (not after && || | &), not in a
-# loop, function, if, subshell, quote or heredoc, and the name assigned nowhere else in the command.
-_ASSIGN = re.compile(r"(?:^|(?<=[;\n]))[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)="
-                     r"(\"?\$\(\s*mktemp\b[^()$`;&|<>\n\"]*\)\"?|\"[^\"$`\\\n]*\"|'[^'\n]*'|[^\s;&|<>()$`\"'\\]+)"
-                     r"(?=[ \t]*(?:[;\n]|$))")
-_NESTED = re.compile(r"[{}()`]|<<|\\\n|\b(do|done|then|fi|if|elif|else|case|esac|while|until|for|function|select)\b")
-CACHE_DIRS = ("__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache")
-
-
-def _mktemp_path(args):
-    """Where `mktemp ARGS` creates its file or folder (a path with its XXXX left in), as GNU mktemp decides."""
-    try:
-        tok = shlex.split(args)
-    except ValueError:
-        return None
-    tmp = os.environ.get("TMPDIR") or "/tmp"
-    base, template, i = None, None, 0
-    while i < len(tok):
-        a = tok[i]
-        if a in ("-p", "--tmpdir") and i + 1 < len(tok) and not tok[i + 1].startswith("-"):
-            base, i = tok[i + 1], i + 1
-        elif a.startswith("--tmpdir="):
-            base = a.split("=", 1)[1] or tmp
-        elif a in ("-t", "--tmpdir"):
-            base = base or tmp
-        elif not a.startswith("-"):
-            template = a
-        i += 1
-    if template is None:
-        return os.path.join(base or tmp, "tmp.XXXXXXXXXX")
-    template = os.path.expanduser(template)
-    if "/" in template:
-        return template
-    return os.path.join(base, template) if base else template  # no folder given: relative to the cwd
-
-
-def _shell_vars(cmd):
-    """name → (offset, value, from_mktemp) for the variables cmd sets in a way that can be relied on (see _ASSIGN)."""
-    out = {}
-    for m in _ASSIGN.finditer(cmd):
-        name, val = m.group(1), m.group(2)
-        prefix = cmd[:m.start()]
-        if _NESTED.search(prefix) or prefix.count('"') % 2 or prefix.count("'") % 2:
-            continue
-        others = re.findall(rf"(?<![\w$-]){name}\+?=|\b(for|read|unset|local|declare|typeset|readonly|mapfile|readarray"
-                            rf"|getopts)\b[^;&|\n]*(?<![\w$-]){name}\b", cmd)
-        if len(others) != 1:
-            continue
-        mk = re.fullmatch(r"\"?\$\(\s*mktemp\b([^)]*)\)\"?", val)
-        if mk:
-            path = _mktemp_path(mk.group(1))
-        else:
-            path = val[1:-1] if val[:1] in "\"'" else val
-            path = os.path.expanduser(path) if path.startswith("~/") else path
-        if path:
-            out[name] = (m.end(), path, bool(mk))
-    return out
-
-
-def _resolve(arg, svars, at):
-    """arg with $NAME / ${NAME} of a variable set before offset `at` put in; unchanged when any part can't be known.
-    A mktemp variable is only taken as `$D` or `$D/<plain path>`: if mktemp failed it is empty, and `$D/*` is `/*`."""
-    m = re.fullmatch(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))(/.*)?", arg)
-    if not m:
-        return arg
-    name, rest = m.group(1) or m.group(2), m.group(3) or ""
-    v = svars.get(name)
-    if not v or v[0] > at or "$" in rest or (v[2] and re.search(r"[*?\[]", rest)):
-        return arg
-    return v[1] + rest
-
-
-def _cache_dir(p):
-    """A Python tool's cache folder (`x/__pycache__`), which is rebuilt on its own: deleting it is never a loss. The
-    name must be the last part, with no trailing slash (which would follow a symlink), `..`, glob or variable."""
-    return (".." not in p and not re.search(r"[*?\[$`]", p)
-            and any(p == c or p.endswith("/" + c) for c in CACHE_DIRS))
-
-
-def _scratch(paths):
-    return bool(paths) and all(_tmp_only([p]) or _cache_dir(p) for p in paths)
+def _is_scratch(p):
+    return _tmp_only([p])
 
 
 def deletes(cmd, project_dir=None, tempdir=None):
     """Why a shell command deletes files in a way that needs a yes, or None. Recursive/forced `rm` (flags in any
-    position), `git rm`, `find -delete` and deletes from Python count; deleting only under /tmp (scratch files a
-    task made itself) doesn't. cmd/PowerShell deletes (del, rd /s, Remove-Item) are judged by _win_delete."""
-    if re.search(r"shutil\.rmtree|os\.(remove|unlink|rmdir|removedirs)\(|\.unlink\(|\.rmdir\(", cmd):
-        return "it deletes files from a script"
+    position), `git rm`, `find -delete`/`-exec rm` and deletes from Python count; deleting only scratch files
+    (under /tmp or a dedicated $TMPDIR, or Python caches) doesn't, judged by scratch.Shell through the command's own
+    variables and cds. One that looks like scratch but can't be proven gives SCRATCH_MAYBE, which in auto mode the
+    step checker judges. cmd/PowerShell deletes (del, rd /s, Remove-Item) are judged by _win_delete."""
     if _DOTNET_DELETE.search(cmd):
         return "it deletes files from a script"
     for seg in re.split(r"&&|\|\||[;&|\n]", cmd):  # cmd also chains with a single &
@@ -454,38 +375,69 @@ def deletes(cmd, project_dir=None, tempdir=None):
             rest = seg[m.end():].split("}")[0].strip().rstrip(")}").strip()
             if why := _win_delete(m.group(1), rest, project_dir, tempdir):
                 return why
-    svars = _shell_vars(cmd)
-    pos = 0
-    for seg in re.split(r"&&|\|\||[;|\n]", cmd):
-        at, pos = cmd.find(seg, pos), cmd.find(seg, pos) + len(seg)  # where the segment starts, for _resolve
+    worst = scratch.OK
+    py = scratch.script_deletes(cmd, _is_scratch)
+    if py == scratch.HARD:
+        return "it deletes files from a script"
+    sh = scratch.Shell(cmd, _is_scratch)
+    parts = re.split(r"(&&|\|\||[;|\n])", cmd)
+    segs, seps = parts[0::2], parts[1::2]
+    cds, cwd, sure, at = 0, None, False, 0
+    toks = []
+    for k, seg in enumerate(segs):  # first pass: the top-level `cd`s, so a relative target can be placed
         try:
             tok = shlex.split(seg, comments=True)
         except ValueError:
             tok = seg.split()
+        toks.append((tok, at))
+        if tok[:1] == ["cd"] and sh._plain_prefix(cmd[:at]):
+            cds += 1
+        at += len(seg) + (len(seps[k]) if k < len(seps) else 0)
+    track = scratch.cwd_trackable(cmd, cds)
+    for k, (tok, at) in enumerate(toks):
+        if k and seps[k - 1] != "&&":
+            sure = False  # the cd before may have failed, leaving the folder it started in
+        if tok[:1] == ["cd"]:
+            cwd = sh.cd_target(tok, at) if track and sh._plain_prefix(cmd[:at]) else None
+            sure = cwd is not None
+            continue
         for i, t in enumerate(tok):
             git = t == "rm" and i > 0 and tok[i - 1] == "git"
-            if t == "find" and "-delete" in tok[i:]:
-                roots = [x for x in tok[i + 1:] if not x.startswith("-")][:1]
-                if not _tmp_only([_resolve(r, svars, at) for r in roots]):
+            if t == "find":
+                v = sh.find_verdict(tok, i, at, cwd, sure)
+                if v == scratch.HARD:
                     return "it deletes files (find -delete)"
+                worst = max(worst, v or scratch.OK)
             if t not in ("rm", "rmdir") or (t == "rmdir" and not git):
                 continue
+            if i and tok[i - 1] in ("-exec", "-execdir", "-ok", "-okdir"):
+                continue  # judged with its find
             args = tok[i + 1:]
             opts = [a for a in args if a.startswith("-")]
-            targets = [_resolve(a, svars, at) for a in args if not a.startswith("-")]
+            targets = [a for a in args if not a.startswith("-")]
             if git:
-                if "--cached" not in opts and not _tmp_only(targets):
+                if "--cached" not in opts and not all(sh.judge(a, at, cwd, sure) == scratch.OK for a in targets):
                     return "it deletes files from the project (git rm)"
                 continue
             forced = any(o in ("--recursive", "--force") or (not o.startswith("--") and re.search(r"[rRf]", o))
                          for o in opts)
-            if forced and not _scratch(targets):
+            if not forced:
+                continue
+            if not targets:
+                return "it deletes files recursively or forcibly"  # rm -rf with what? ($(...) | xargs, ...)
+            recursive = any(o == "--recursive" or (not o.startswith("--") and re.search(r"[rR]", o)) for o in opts)
+            v = max(sh.judge(a, at, cwd, sure, recursive) for a in targets)
+            if v == scratch.HARD:
                 return "it deletes files recursively or forcibly"
-    return None
+            worst = max(worst, v)
+    return SCRATCH_MAYBE if worst == scratch.SOFT else None
 
 
 # A risky step still goes ahead without asking when the user's own request named it ("restart cv" → the restart,
 # "push it" → git push). Reasons not listed here (downloaded scripts, disks, files outside the project) always ask.
+# deletes() for a delete that looks like scratch space but can't be proven (a value made in a function or loop):
+# the step checker may judge it in auto mode (CHECKABLE_RISKS)
+SCRATCH_MAYBE = "it deletes what look like scratch files"
 DELETE_WORDS = {"delete", "remove", "rm", "clean", "cleanup", "wipe"}
 IMPLIED_BY = {
     "it restarts the voice app": {"restart", "relaunch", "reload"},
@@ -501,6 +453,7 @@ IMPLIED_BY = {
     "it deletes files from the project (git rm)": DELETE_WORDS,
     "it deletes files recursively or forcibly": DELETE_WORDS,
     "it deletes files outside the project": DELETE_WORDS,
+    SCRATCH_MAYBE: DELETE_WORDS,
 }
 
 
@@ -512,7 +465,7 @@ MODE_FILE = os.path.join(STATE_DIR, "approval.json")
 # In auto mode the step checker may let these risky steps through. Every other reason (root, git push or history
 # rewrites, publishing, disk or power, downloaded scripts, system or key files, deleting outside the project or from a
 # script, restarting cv) always comes to the user.
-CHECKABLE_RISKS = {"it installs or removes packages", "it stops running processes", "it changes system services",
+CHECKABLE_RISKS = {SCRATCH_MAYBE, "it installs or removes packages", "it stops running processes", "it changes system services",
                    "it changes a file outside the project"}
 DELETE_RISKS = {"it deletes files recursively or forcibly", "it deletes files (find -delete)",
                 "it deletes files from the project (git rm)"}

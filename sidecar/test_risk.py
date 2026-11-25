@@ -270,11 +270,16 @@ def test_windows_style_edit():
     check("risk: write to Program Files via Edit asks", edit(r"C:\Program Files\x\a.txt", "Edit") == "it changes a sensitive system or key file")
 
 
-# ---- scratch deletes: $TMPDIR, variables set in the same command, cache folders, and dd as a word
+# ---- scratch deletes: $TMPDIR, the command's own variables and cds, find, Python, caches, and dd as a word
+SOFT = agents.SCRATCH_MAYBE
+
+
 @pytest.mark.linux_only
 def test_scratch_deletes(monkeypatch):
     monkeypatch.setenv("TMPDIR", "/home/u/tmp")
     monkeypatch.setenv("HOME", "/home/u")
+    for v in ("B", "D", "T", "P", "d"):
+        monkeypatch.delenv(v, raising=False)
     ALLOW = [
         "rm -rf /home/u/tmp/build.x1",
         "rm -rf ~/tmp/claude-1000/scratch/a",
@@ -288,39 +293,90 @@ def test_scratch_deletes(monkeypatch):
         "rm -rf ~/.claude/skills/track/scripts/__pycache__",
         "rm -rf proj/.pytest_cache __pycache__",
         "for dd in 2026-11-24 2026-11-23; do run --date $dd | grep x; done",
+        # a variable that may be unset: rm -rf "$T" is then a no-op, else one of its (scratch) values
+        'cd /tmp && T=~/tmp/fix.Vxdh; make; rm -rf "$T"; ls',
+        'rm -rf "$B"; B=/tmp/x',
+        "true && B=/tmp/x; rm -rf $B",
+        "f(){ B=/tmp/x; }; rm -rf $B",
+        "if false; then\nB=/tmp/x\nfi; rm -rf $B",
+        "S=/home/u/tmp/s; d=$S/case_a; rm -rf $d; d=$S/case_b; rm -rf $d",
+        # values built from other variables, $TMPDIR and $HOME from the environment
+        "T=/home/u/tmp/trk; C=$T/.cache/op; rm -f $C/*",
+        'rm -rf "$TMPDIR/build"',
+        "rm -rf ${HOME}/tmp/x",
+        # quoted text and heredocs aren't assignments; `source` as a word isn't the command
+        'T=$(mktemp -d ~/tmp/r.XXXX); echo "T=$T"\ncd $T\nrm -f recipes.csv',
+        "T=/home/u/tmp/r; cat > $T/p.csv <<'EOF'\nname,source\nEOF\nrm -rf $T/out",
+        "run --source x; T=/tmp/q; rm -rf $T",
+        # relative paths after a cd into scratch
+        "T=/home/u/tmp/r; cd $T && make && rm -rf build",
+        "cd /tmp/w; rm -f a.csv",
+        # find and Python
+        "find /home/u/tmp/x -delete",
+        "find ~/.claude/skills/track -name __pycache__ -exec rm -rf {} +",
+        "find . -name __pycache__ -o -name '*.pyc' -delete",
+        "find /tmp/job -type f -exec rm -f {} +",
+        "python3 -c \"import shutil; shutil.rmtree('/tmp/x')\"",
+        "python3 -c \"import os; os.remove('/home/u/tmp/a.txt')\"",
+        "python3 - <<'EOF'\nimport tempfile, shutil\nd = tempfile.mkdtemp()\nshutil.rmtree(d)\nEOF",
+        "python3 -c \"from pathlib import Path; Path('/tmp/a').unlink()\"",
     ]
     for c in ALLOW:
         check(f"scratch delete allowed: {c!r}", bash(c) is None, str(bash(c)))
+    MAYBE = [  # can't be proven: the step checker judges these in auto mode
+        "S=/home/u/tmp/s; mk(){ d=$S/case_$1; rm -rf $d; }; mk a",
+        "T=$(cat ~/tmp/current); rm -rf \"$T\"",
+        "T=/home/u/tmp/r; cd $T; rm -rf build",  # if that cd failed, build is in the project
+        "true && B=/tmp/x; rm -rf $B/sub",  # unset, that's /sub
+        "find ~/tmp -name 'bought-*' -delete",  # the scratch folder itself is a root
+    ]
+    for c in MAYBE:
+        check(f"goes to the checker: {c!r}", bash(c) == SOFT, str(bash(c)))
     ASK = [
         "rm -rf ~/tmp",  # the scratch folder itself
         "rm -rf /home/u/tmp/../x",
         "rm -rf ~/tmpx/a",
         'rm -rf "$B"',  # never set here
-        'rm -rf "$B"; B=/tmp/x',  # set only after the delete
-        "B=/tmp/x; B=/; rm -rf $B",  # set twice
-        "true && B=/tmp/x; rm -rf $B",  # conditional assignment
-        "false || B=/tmp/x; rm -rf $B",
-        "f(){ B=/tmp/x; }; rm -rf $B",  # in a function
-        "for x in; do\nB=/tmp/x\ndone; rm -rf $B/*",  # in a loop that may not run
-        "if false; then\nB=/tmp/x\nfi; rm -rf $B",
-        "(B=/tmp/x); rm -rf $B",  # in a subshell
-        'echo "a;\nB=/tmp/x"; rm -rf $B',  # inside a quote
-        "B=/tmp/x cmd; rm -rf $B",  # only an env prefix for cmd
-        "B=$HOME/x; rm -rf $B",  # a value that isn't plain text
-        "for B in /tmp/x /; do :; done; B=/tmp/x; rm -rf $B",
+        "B=/tmp/x; B=/; rm -rf $B",
+        "for B in /tmp/x /; do :; done; rm -rf $B",
+        "read B; rm -rf $B",
+        "B=/tmp/x; eval \"$s\"; rm -rf $B",
+        "B=/tmp/x; source env.sh; rm -rf $B",
+        "B=$HOME/x; rm -rf $B",
+        "for x in; do\nB=/tmp/x\ndone; rm -rf $B/*",  # unset, that's /*
         "D=$(mktemp -d); rm -rf $D/*",  # if mktemp failed, this is /*
-        "D=$(mktemp -d ~/x.XXXX); rm -rf $D",  # mktemp outside scratch
-        "D=$(mktemp -d x.XXXX); rm -rf $D",  # relative to the cwd
+        "D=$(mktemp -d ~/x.XXXX); rm -rf $D",
+        "D=$(mktemp -d x.XXXX); rm -rf $D",
+        'rm -rf "$PWD/x"',
         "rm -rf ~/proj/__pycache__/",  # trailing slash follows a symlink
         "rm -rf __pycache__/../..",
         "rm -rf ~/x/__pycache__*",
         "rm -rf ~/x/pycache",
+        "cd ~/proj && rm -rf build",  # a cd out of scratch
+        "(cd /tmp/w); rm -rf build",  # a cd that can't be followed
+        "cd /tmp/w; rm -rf /home/u/x",
+        "find ~/proj -delete",
+        "find . ! -name __pycache__ -delete",
+        "find . -name __pycache__ -o -delete",
+        "find . -name __pycache__ -o -type f -delete",
+        "find ~/proj -path '*__pycache__*' -delete",
+        "find ~/proj -exec rm -rf {} +",
     ]
     for c in ASK:
-        check(f"still asks: {c!r}", bash(c) == FORCED, str(bash(c)))
+        check(f"still asks: {c!r}", bash(c) not in (None, SOFT), str(bash(c)))
+    for c in ("python3 -c \"import shutil; shutil.rmtree('~/tmp/x')\"",  # Python doesn't expand ~
+              "python3 -c \"import os; os.remove(p)\"",
+              "python3 -c \"import shutil; shutil.rmtree('/home/u/x')\"",
+              "python3 - <<'EOF'\nimport tempfile, shutil\nd = tempfile.mkdtemp(dir='/home/u')\nshutil.rmtree(d)\nEOF"):
+        check(f"script delete asks: {c!r}", bash(c) == "it deletes files from a script", str(bash(c)))
     check("dd with of= still asks", bash("dd bs=4M of=/dev/sda < img") == DISK)
     check("redirect onto a disk asks", bash("cat img > /dev/nvme0n1") == DISK)
     check("redirect to /dev/null is fine", bash("make > /dev/null 2>&1") is None)
+
+
+def test_scratch_maybe_goes_to_the_checker_in_auto_mode():
+    check("checkable", agents.SCRATCH_MAYBE in agents.CHECKABLE_RISKS)
+    check("a request to delete names it", "delete" in agents.IMPLIED_BY[agents.SCRATCH_MAYBE])
 
 
 def test_scratch_dirs_trust_only_a_dedicated_tmpdir():
