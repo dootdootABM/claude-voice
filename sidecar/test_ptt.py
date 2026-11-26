@@ -3,6 +3,7 @@ combo logic. No real keyboard, microphone, terminal or model is used."""
 
 import asyncio
 import json
+import time
 import types
 
 import numpy as np
@@ -517,31 +518,37 @@ def test_window_mode_key_status_and_toggle_fallback(tmp_path, monkeypatch):
         app = tui.VoiceApp(tui.make_parser().parse_args([]))
         fake = app.engine = FakeEngine()
         async with app.run_test(size=(80, 24)) as pilot:
-            await pilot.pause(0.6)
             status = lambda: (str(app.query_one("#status").render()), str(app.query_one("#hints").render()))
-            await pilot.pause(0.3)
-            words, hints = status()
+
+            async def until(check, timeout=5.0):
+                """Wait for the status line to catch up: it is redrawn on a 0.2 s timer, which a busy machine
+                (the orb draws on the same loop) can push past any fixed pause."""
+                deadline = time.monotonic() + timeout
+                while not check() and time.monotonic() < deadline:
+                    await pilot.pause(0.05)
+                return status()
+
+            words, hints = await until(lambda: fake.ready and status()[0] == "listening")
             assert words == "listening" and "p push to talk" in hints
 
             await pilot.press("v")  # always listening: v does nothing
             assert fake.ptt_calls == []
 
             await pilot.press("p")
-            await pilot.pause(0.3)
             assert fake.input_mode == "push_to_talk"
-            words, hints = status()
+            words, hints = await until(lambda: status()[0] == "press V to talk")
             assert words == "press V to talk" and "V again stops" in hints and "p always listening" in hints
             assert json.load(open(tui.STATE_FILE, encoding="utf-8"))["input_mode"] == "push_to_talk"  # saved with the other prefs
 
             await pilot.press("v")  # no release events here: press toggles
             assert fake.ptt_calls == ["toggle"]
             fake.state = "talking"
-            await pilot.pause(0.3)
+            await until(lambda: status()[1] == "press V to send")
             assert status()[0] == "listening" and status()[1] == "press V to send"
             fake.state = "listening"
 
             app.keys = types.SimpleNamespace(release_supported=True, reset=lambda: False)  # a terminal with releases
-            await pilot.pause(0.3)
+            await until(lambda: status()[0] == "hold V to talk")
             assert status()[0] == "hold V to talk"
             await pilot.press("v")  # the parser hook handles it in that case: the app does nothing
             assert fake.ptt_calls == ["toggle"]
