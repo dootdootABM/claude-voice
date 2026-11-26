@@ -193,6 +193,7 @@ async def watch_job(claims):
         assert "+9 more tool uses" in preview and "30.1k tokens" in preview
         assert reviewer.status == "blocked" and "a builder is editing" in shown(reviewer.preview)
         assert app.job and [w.agent for w in app.flow.workers()] == ["builder"]  # the blocked one isn't running
+        assert not app.query_one("#usage").display and builder.model is None  # an older log: no usage, no models
         assert "builder" in shown(app.query_one("#workers")) and app.query_one("#workers").display
         assert "1 worker running" in shown(app.query_one("#titles"))
         refused = [b for b in builder.query(lv.ToolBlock) if b.state == "error"]
@@ -228,3 +229,92 @@ async def watch_job(claims):
 
 def test_job_view(claims):
     asyncio.run(watch_job(claims))
+
+
+JOB_USAGE = (Path(__file__).parent / "testdata" / "live_job_usage.jsonl").read_text(encoding="utf-8").splitlines(
+    keepends=True)
+
+
+async def watch_job_usage(claims):
+    write(JOB_USAGE)
+    app = lv.LiveApp(KEY)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause(0.8)
+        subs = {s.agent: s for s in app.query(lv.SubAgent)}
+        assert "· opus 5.5" in shown(subs["builder"].head) and "· haiku 5.5" in shown(subs["scout"].head)
+        assert "job · opus 5.5 · working" in shown(app.query_one("#titles"))
+        line = shown(app.query_one("#usage"))
+        assert "88k read · 91% cached · ~870 out" in line and "5h 23%" in line and "week 50%" in line
+        assert "$" not in line
+
+        await pilot.press("a")  # every agent with its model and usage
+        await pilot.pause(0.3)
+        assert app.side == "agents" and app.query_one("#agents").display and not app.query_one("#body").display
+        ol = app.query_one("#agents-list")
+        rows = [str(ol.get_option_at_index(i).prompt) for i in range(ol.option_count)]
+        assert [r.split()[1:3] for r in rows] == [["orchestrator", "opus"], ["scout", "#1"], ["builder", "#1"],
+                                                  ["reviewer", "#1"], ["step", "checker"]]
+        assert "haiku 5.5" in rows[1] and "completed" in rows[1] and " 22k " in rows[1]  # 2 calls, 21.6k read
+        assert "opus 5.5" in rows[2] and "running" in rows[2] and "blocked" in rows[3]
+        assert "sonnet 5.5" in rows[4] and "2 checks" in rows[4]
+        assert "all" in shown(app.query_one("#agents-foot")) and "5h 23%" in shown(app.query_one("#agents-foot"))
+        ol.highlighted = 2
+        await pilot.press("enter")  # the builder on its own, its diffs in full
+        await pilot.pause(0.3)
+        assert app.focus_sub is subs["builder"] and app.focus_from == "agents" and app.side is None
+        diffs = [f for f in app.query_one("#focus").query(lv.Fold) if f.rows and isinstance(f.rows[0], lv.DiffRow)]
+        assert diffs and all(f.preview == lv.EXPANDED_LINES for f in diffs)
+        assert "opus 5.5" in shown(app.query_one("#titles"))
+        await pilot.press("escape")  # back where it was opened from
+        await pilot.pause(0.2)
+        assert app.side == "agents" and app.focus_flow is None
+
+        await pilot.press("c")  # every change, by file
+        await pilot.pause(0.3)
+        assert app.side == "changes" and app.query_one("#changes").display
+        heads = [shown(f[1]) for f in app.change_files.values()]
+        assert len(heads) == 1 and "sidecar/audio.py" in heads[0] and "builder #1" in heads[0]
+        write([json.dumps({"v": 1, "ts": 1700001015.0, "kind": "tool_use", "id": "n6", "name": "Edit",
+                           "summary": "/home/user/claude-voice/sidecar/echo.py", "parent": "a2", "agent": "builder",
+                           "input": {"file_path": "/home/user/claude-voice/sidecar/echo.py", "old_string": "a = 1",
+                                     "new_string": "a = 2"}}) + "\n",
+               json.dumps({"v": 1, "ts": 1700001015.2, "kind": "tool_result", "tool_use_id": "n6", "text": "ok",
+                           "is_error": False, "parent": "a2", "agent": "builder"}) + "\n"], mode="a")
+        await pilot.pause(0.6)  # drawn while the pane is open
+        assert list(app.change_files) == ["sidecar/audio.py", "sidecar/echo.py"]
+        assert "+1 −1" in shown(app.change_files["sidecar/echo.py"][1])
+        assert "Changes · 2 files · 2 edits" in shown(app.query_one("#titles"))
+        fold = app.change_files["sidecar/echo.py"][2] and app.changes_flow.expandables[-1]
+        app.select(fold)
+        await pilot.press("enter")  # the worker that made it
+        await pilot.pause(0.3)
+        assert app.focus_sub is subs["builder"] and app.focus_from == "changes"
+        await pilot.press("escape")
+        await pilot.pause(0.2)
+        assert app.side == "changes"
+        await pilot.press("escape")
+        await pilot.pause(0.2)
+        assert app.side is None and app.query_one("#body").display and app.follow
+
+        write([json.dumps({"v": 1, "ts": 1700001030.0, "kind": "round_end", "duration_s": 30, "turns": 9, "ok": True,
+                           "cap_pct": 41, "model_usage": {"claude-opus-5-5": {
+                               "in": 9, "cache_read": 60000, "cache_write": 8000, "out": 5000}}}) + "\n"], mode="a")
+        await pilot.pause(0.5)
+        line = shown(app.query_one("#usage"))
+        assert "~" not in line and "5.1k out" in line and "cap 41%" in line  # exact: 5000 + the checks
+        await pilot.press("q")
+
+
+def test_agents_changes_and_usage(claims):
+    asyncio.run(watch_job_usage(claims))
+
+
+def test_render_usage_warns_near_the_limits():
+    p = pal()
+    lim = {"five_hour": {"pct": 85, "resets": None}, "seven_day": {"pct": 20, "resets": None}, "status": "allowed"}
+    t = lv.render_usage(None, lim, 100, p)
+    assert t.plain == "5h 85% · week 20%  │  cap 100%"
+    styles = {t.plain[s.start:s.end]: str(s.style) for s in t.spans}
+    assert p.hex("error") in styles["5h 85%"] and p.hex("error") not in styles["week 20%"]
+    assert "bold" in styles["cap 100%"]
+    assert lv.render_usage(None, None, None, p) is None

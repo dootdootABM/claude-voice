@@ -476,6 +476,9 @@ def test_claude_code_details_are_logged(state):
                    "usage": {"total_tokens": 36777, "tool_uses": 10, "duration_ms": 48422}})
     evs = live.read_all("t1")
     assert all(live.problems(e) == [] for e in evs), [live.problems(e) for e in evs]
+    used = [e for e in evs if e["kind"] == "usage"]  # one per message here (m1 grew by less than TOKENS_STEP)
+    assert [(e["msg"], e["out"]) for e in used] == [("m1", 60), ("m2", 18)]  # m2: its tool input, ~4 chars a token
+    evs = [e for e in evs if e["kind"] != "usage"]
     kinds = [e["kind"] for e in evs]
     assert kinds == ["thinking", "tool_use", "tokens", "tool_result", "tool_use", "subagent_start", "progress",
                      "subagent_end", "subagent_end"]
@@ -525,3 +528,106 @@ def test_raising_the_cap_never_lands_below_whats_used(state):
     b.task.budget = 40.0
     note = b.budget_note()
     assert "budget_usd 90" in note and "cap 40, used 45" in note
+
+
+def usage_msg(mid, model="claude-opus-5-5", inp=2, read=1000, write=500, out=1, content=(), parent=None):
+    ev = {"type": "assistant", "message": {"id": mid, "model": model, "content": list(content), "usage": {
+        "input_tokens": inp, "cache_read_input_tokens": read, "cache_creation_input_tokens": write,
+        "output_tokens": out}}}
+    if parent:
+        ev["parent_tool_use_id"] = parent
+    return ev
+
+
+def test_usage_and_models_are_logged(state):
+    """Each model call's usage with its model, a subagent's under its parent, the last numbers at the round's end,
+    and a worker's configured model on its start."""
+    b = backend(state)
+    b.task.model = "opus"
+    b.agent_models = {"builder": "opus", "scout": "haiku"}
+    b._live_event(usage_msg("m1", content=[{"type": "tool_use", "id": "a1", "name": "Agent",
+                                            "input": {"subagent_type": "scout", "prompt": "p"}}]))
+    b._live_event({"type": "system", "subtype": "task_started", "task_id": "w1", "tool_use_id": "a1",
+                   "subagent_type": "scout"})
+    b._live_event(usage_msg("s1", model="claude-haiku-5-5", read=8000, parent="a1"))
+    b._live_event(usage_msg("s1", model="claude-haiku-5-5", read=8000, out=40, parent="a1"))  # +39: not yet
+    b._live_event({"type": "result", "subtype": "success"})  # ... but at the round's end
+    evs = live.read_all("t1")
+    assert all(live.problems(e) == [] for e in evs), [live.problems(e) for e in evs]
+    used = [(e["msg"], e.get("model"), e["cache_read"], e["out"], e.get("parent"), e.get("agent"))
+            for e in evs if e["kind"] == "usage"]
+    assert used[0][:2] == ("m1", "claude-opus-5-5")
+    assert used[1:] == [("s1", "claude-haiku-5-5", 8000, 1, "a1", "scout"),
+                        ("s1", "claude-haiku-5-5", 8000, 40, "a1", "scout")]
+    start = next(e for e in evs if e["kind"] == "subagent_start")
+    assert start["model"] == "haiku"
+    tot = b.task.usage
+    assert tot.agent("a1")["out"] == 40 and tot.agent("a1")["calls"] == 1 and tot.agent("main")["calls"] == 1
+
+
+def test_round_start_names_the_model_and_role(state):
+    b = backend(state)
+    b.task.model, b.task.kind = "opus", "job"
+
+    async def send(text):
+        pass
+
+    b.proc = types.SimpleNamespace(send=send)
+    asyncio.run(b.send_user("do it"))
+    ev = live.read_all("t1")[0]
+    assert (ev["model"], ev["role"]) == ("opus", "orchestrator")
+
+
+def test_limits_are_logged_only_when_they_change(state):
+    b = backend(state)
+    seen = []
+    b.app.note_limits = lambda ev: seen.append(ev)
+
+    def rl(five, week, status="allowed"):
+        return {"type": "rate_limit_event", "rate_limit_info": {"status": status, "unifiedWindows": {
+            "five_hour": {"utilization": five, "resetsAt": 1795183200, "status": "allowed"},
+            "seven_day": {"utilization": week, "resetsAt": 1795201200, "status": "allowed"}}}}
+
+    for ev in (rl(0.01, 0.5), rl(0.01, 0.5), rl(0.23, 0.5)):
+        b._live_event(ev)
+    evs = [e for e in live.read_all("t1") if e["kind"] == "limits"]
+    assert [(e["five_hour"]["pct"], e["seven_day"]["pct"]) for e in evs] == [(1, 50), (23, 50)]
+    assert all(live.problems(e) == [] for e in evs) and len(seen) == 3  # the app hears every one
+
+
+def test_round_end_logs_the_rounds_share_per_model_and_the_cap(state):
+    """result.modelUsage is cumulative for a claude process: round_end logs each round's share, from zero again
+    after a new process."""
+    b = backend(state)
+    b.proc_cost = 4.0  # of a 10 cap
+    b.proc = object()
+
+    def res(inp, out):
+        return {"modelUsage": {"claude-opus-5-5": {"inputTokens": inp, "outputTokens": out, "cacheReadInputTokens": 0,
+                                                   "cacheCreationInputTokens": 0, "costUSD": 9.9}}}
+
+    first = b._round_usage(res(100, 10))
+    second = b._round_usage(res(150, 30))
+    b.proc = object()  # a fresh orchestrator
+    third = b._round_usage(res(20, 2))
+    assert first == {"claude-opus-5-5": {"in": 100, "cache_read": 0, "cache_write": 0, "out": 10}}
+    assert second == {"claude-opus-5-5": {"in": 50, "cache_read": 0, "cache_write": 0, "out": 20}}
+    assert third == {"claude-opus-5-5": {"in": 20, "cache_read": 0, "cache_write": 0, "out": 2}}
+    assert b.task.usage.total()["out"] == 32 and b._cap_pct() == 40
+
+
+def test_usage_status_has_no_money(state):
+    app = object.__new__(agents.App)
+    app.tasks, app.limits = {}, None
+    assert "aren't known" in app.usage_status()
+    app.note_limits({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "unifiedWindows": {
+        "five_hour": {"utilization": 0.23, "resetsAt": 0}, "seven_day": {"utilization": 0.5, "resetsAt": 0}}}})
+    t = agents.Task("t1", {"title": "audit", "project_dir": str(state), "route": "job", "budget_usd": 10})
+    t.usage.add("main", "m1", {"model": "claude-opus-5-5", "in": 2, "cache_read": 9000, "cache_write": 1000,
+                               "out": 400})
+    t.state = "idle"
+    app.tasks["t1"] = t
+    text = app.usage_status()
+    assert "23% of the five-hour limit" in text and "50% of the weekly limit" in text
+    assert "t1 (job" in text and "10k tokens read" in text and "90%" in text
+    assert "$" not in text and "dollar" not in text.lower()

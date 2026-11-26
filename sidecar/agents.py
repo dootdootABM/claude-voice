@@ -29,6 +29,7 @@ import scratch
 from audio import SentenceSplitter
 from projects import find_projects, named_project
 import sessions
+import usage
 from claude_proto import ClaudeProc, SdkMcpServer
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -49,7 +50,8 @@ def log_round(task, text, queued=False):
     if not queued:
         task.round_t0 = time.monotonic()
     live.emit(task.live_key, "round_start", prompt=text, queued=True if queued else None,
-              cwd=getattr(task, "project_dir", None))
+              cwd=getattr(task, "project_dir", None), model=getattr(task, "model", None),
+              role="orchestrator" if getattr(task, "kind", None) == "job" else "backend")
 
 
 def decided_by(who):
@@ -630,6 +632,7 @@ START_OVER_SCHEMA = {
     },
     "required": ["task_id", "user_quote"],
 }
+USAGE_SCHEMA = {"type": "object", "properties": {}}
 SHOW_SCHEMA = {
     "type": "object",
     "properties": {"task_id": {"type": "string", "description": "The task whose output to show; omit for the latest."}},
@@ -774,6 +777,7 @@ class Task:
         self.session_id = None  # the Claude Code session, so the work can be resumed later
         self.fork = False  # resume into a copy of the session (it may be open elsewhere)
         self.context = 0  # tokens the conversation carries (from its latest model call)
+        self.usage = usage.Totals()  # tokens by agent, this launch (main window, usage_status)
         self.nudged = 0  # how many of CONTEXT_NUDGES were passed on to Haiku
         self.idle_since = None  # monotonic time it went idle (set when a round ends)
         self.handover = None  # a Future while this conversation writes its handover note (see Front._fresh)
@@ -885,6 +889,30 @@ class App:
         self.restart_requested = False  # exit with RESTART_EXIT so scripts/cv relaunches the app
         self.front = Front(self, front_model)
         self.output_was_open = False  # the last show_output found the task's window already open
+        self.limits = None  # the subscription's limits (usage.parse_limits), from whichever stream saw them last
+
+    def note_limits(self, ev):
+        """A rate_limit_event from any claude process. → the limits when they changed, else None."""
+        lim = usage.parse_limits(ev)
+        if lim is None or usage.same_limits(lim, self.limits):
+            return None
+        self.limits = lim
+        return lim
+
+    def usage_status(self):
+        """What usage_status says: the limits, and each open task's tokens and model. Tokens only, no money."""
+        lines = [usage.spoken_limits(self.limits) or "The limits aren't known yet (they come with the next reply)."]
+        for t in self.tasks.values():
+            if not (t.open or t.state == "saved") or not t.usage:
+                continue
+            tot = t.usage.total()
+            line = (f"{t.id} ({t.kind}, {t.model}, {t.state}): {usage.fmt_tokens(usage.read_tokens(tot))} tokens "
+                    f"read, {usage.cache_pct(tot) or 0}% of them from the cache, about {usage.fmt_tokens(tot['out'])} "
+                    "written")
+            if t.kind == "job" and getattr(t, "budget", None):
+                line += f"; {round(100 * t.spent / t.budget)}% of its usage cap"
+            lines.append(line + ".")
+        return "\n".join(lines)
 
     # ---- approval mode ---------------------------------------------------------------------------------
     @property
@@ -1186,6 +1214,9 @@ class Front:
                             "or its work live while it runs. For when they want to read, see or watch it (\"show "
                             "me\", \"put that on screen\", \"let me read it\", \"open the live output\").",
                             SHOW_SCHEMA, self._show),
+            "usage_status": ("How much of the user's subscription limits is used (five-hour and weekly) and how "
+                             "many tokens each open task has used. For \"how much usage is left\", \"am I near my "
+                             "limit\", \"how expensive was that job\".", USAGE_SCHEMA, self._usage_status),
             "end_session": ("Close the voice assistant when the user says goodbye or asks to exit or quit.",
                             EXIT_SCHEMA, self._end_session),
         })
@@ -1271,6 +1302,8 @@ class Front:
             self.app.tts.say(s, voice(), "haiku")
 
     def _on_event(self, ev):
+        if ev.get("type") == "rate_limit_event":
+            self.app.note_limits(ev)
         if ev.get("type") == "stream_event":
             e = ev["event"]
             now = self._activity = time.monotonic()
@@ -1572,6 +1605,10 @@ class Front:
         self.app.ui.status(f"{tid}: picking up {found[sid]['title'] or sid[:8]!r}" + (" (as a copy)" if task.fork else ""))
         return await self._continue({**args, "task_id": tid, "same_topic": True}, from_tool=False)
 
+    async def _usage_status(self, args):
+        return (self.app.usage_status() + "\n(Answer in a sentence or two, in percent and rough token counts. "
+                "It's subscription usage: never mention money or dollars.)")
+
     async def _show(self, args):
         task = None
         if tid := args.get("task_id"):
@@ -1784,6 +1821,7 @@ class Backend:
                     self._live("tool_use", id=b.get("id"), name=b.get("name"), summary=live.summarize(b.get("name"), inp),
                                input=inp if b.get("name") in live.FULL_INPUT_TOOLS else None,
                                subagent_type=names.get(b.get("id")), **nest)
+            self._live_usage(ev, msg, nest)
             if not nest:  # the round's output tokens (a message repeats with growing usage: keep its highest)
                 per = d.setdefault("out_tokens", {})
                 out = (msg.get("usage") or {}).get("output_tokens")
@@ -1812,7 +1850,7 @@ class Backend:
             d.setdefault("agent_uses", {})[ev.get("task_id")] = (use, name)
             brief = ev.get("prompt")
             self._live("subagent_start", id=ev.get("task_id"), name=name, description=ev.get("description"), parent=use,
-                       brief=brief[:BRIEF_MAX] if isinstance(brief, str) else None)
+                       brief=brief[:BRIEF_MAX] if isinstance(brief, str) else None, model=self._agent_model(name))
         elif t == "system" and ev.get("subtype") == "task_progress":
             use, _ = d.get("agent_uses", {}).get(ev.get("task_id"), (None, None))
             if use is not None:
@@ -1837,8 +1875,65 @@ class Backend:
                                tokens=u.get("total_tokens"), tool_uses=u.get("tool_uses"), ms=u.get("duration_ms"))
                     if not u:
                         ends[ev.get("task_id")] = (use, name)
+        elif t == "rate_limit_event":
+            lim = usage.parse_limits(ev)
+            self.app.note_limits(ev)
+            if lim is not None and not usage.same_limits(lim, d.get("limits_logged")):
+                d["limits_logged"] = lim
+                self._live("limits", **lim)
         elif t == "result":
+            for mid, (key, nest) in list(d.get("usage_keys", {}).items()):  # each message's last numbers
+                self._log_usage(mid, key, nest, final=True)
             d["out_tokens"], d["out_logged"], d["thought"] = {}, 0, set()
+            d["usage_logged"], d["usage_keys"] = {}, {}
+
+    def _totals(self):
+        """The task's usage.Totals (made here for a task object that has none)."""
+        if getattr(self.task, "usage", None) is None:
+            self.task.usage = usage.Totals()
+        return self.task.usage
+
+    def _live_usage(self, ev, msg, nest):
+        """Count one assistant message's usage (task totals) and log it (usage events, see live.py)."""
+        u = usage.msg_usage(msg)
+        if u is None:
+            return
+        key = ev.get("parent_tool_use_id") or "main"
+        mid = msg.get("id") or f"m{id(msg)}"
+        self._totals().add(key, mid, u)
+        self.__dict__.setdefault("usage_keys", {})[mid] = (key, nest)
+        self._log_usage(mid, key, nest)
+
+    def _log_usage(self, mid, key, nest, final=False):
+        """A usage event for message mid when it's new, its input changed or its output grew by TOKENS_STEP; at the
+        round's end (final) whenever its numbers differ from the ones logged."""
+        cur = self._totals().msgs.get((key, mid))
+        logged = self.__dict__.setdefault("usage_logged", {})
+        last = logged.get(mid)
+        if not cur or last == cur:
+            return
+        if (final or last is None or usage.read_tokens(cur) != usage.read_tokens(last)
+                or cur["out"] - last["out"] >= TOKENS_STEP):
+            logged[mid] = dict(cur)
+            self._live("usage", msg=mid, model=cur.get("model"), **{f: cur.get(f, 0) for f in usage.FIELDS}, **nest)
+
+    def _round_usage(self, res):
+        """The round's exact usage per model, from result.modelUsage (cumulative for this claude process), and the
+        task's totals settled with it."""
+        now = usage.model_usage(res.get("modelUsage"))
+        before = self.__dict__.get("model_usage_base") if self.__dict__.get("model_usage_proc") is self.proc else {}
+        self.model_usage_base, self.model_usage_proc = now, self.proc
+        per_model = usage.round_delta(now, before or {})
+        self._totals().settle(per_model)
+        return per_model
+
+    def _agent_model(self, name):
+        """The model a subagent of this kind was set up with (orchestrator.JobBackend knows); None here."""
+        return None
+
+    def _cap_pct(self):
+        """How much of a job's usage cap is used, in percent (orchestrator.JobBackend); None here."""
+        return None
 
     async def _permission_logged(self, name, inp, req):
         """The permission handler claude is given: _permission, plus a line in the live log with who decided."""
@@ -2099,9 +2194,11 @@ class Backend:
             text = (res.get("result") or "").strip()
             ok = res.get("subtype") == "success"
             t0 = getattr(t, "round_t0", None)
+            per_model = self._round_usage(res)
             self._live("round_end", duration_s=round(res["duration_ms"] / 1000, 1) if res.get("duration_ms")
                        else round(time.monotonic() - t0, 1) if t0 else 0, turns=res.get("num_turns") or 0, ok=ok,
-                       out_tokens=(res.get("usage") or {}).get("output_tokens"))
+                       out_tokens=(res.get("usage") or {}).get("output_tokens"), model_usage=per_model or None,
+                       cap_pct=self._cap_pct())
             t.round_t0 = None
             if self.app.restart_requested:
                 return  # the app is going down; this session gets resumed after the restart

@@ -6,6 +6,7 @@ Run: pytest test_orchestrator.py
 """
 
 import asyncio
+import json
 import os
 import tempfile
 
@@ -268,3 +269,27 @@ def test_run_checker_passes_the_context_as_the_system_prompt_file(monkeypatch):
     with open(cmd[cmd.index("--system-prompt-file") + 1], encoding="utf-8") as f:
         assert f.read().endswith("APPROVED PLAN:\nthe plan")
     assert seen["stdin"] == "THE STEP: Bash (run ls)"  # the plan is not sent again with every step
+
+
+def test_run_checker_logs_its_usage(monkeypatch, tmp_path):
+    """A step check's exact tokens go into the task's totals and its live log; no money in the event."""
+    monkeypatch.setenv("CLAUDE_VOICE_STATE_DIR", str(tmp_path))
+    out = {"total_cost_usd": 0.01, "result": '{"allow": true, "reason": "in the brief"}',
+           "modelUsage": {"claude-sonnet-5-5": {"inputTokens": 3, "outputTokens": 40, "cacheReadInputTokens": 6000,
+                                                "cacheCreationInputTokens": 200, "costUSD": 0.01}}}
+
+    class Proc:
+        async def communicate(self, data):
+            return json.dumps(out).encode(), b""
+
+    async def fake_exec(*cmd, **kw):
+        return Proc()
+
+    monkeypatch.setattr(o.asyncio, "create_subprocess_exec", fake_exec)
+    task = types.SimpleNamespace(project_dir=os.getcwd(), check_cost=0.0, live_key="t9", usage=o.usage.Totals())
+    assert asyncio.run(o.run_checker(task, "THE STEP", "job-t9", "builder edit a.py"))[0] is True
+    (ev,) = o.live.read_all("t9")
+    assert (ev["kind"], ev["model"], ev["in"], ev["cache_read"], ev["cache_write"], ev["out"], ev["allow"]) == (
+        "check", "claude-sonnet-5-5", 3, 6000, 200, 40, True)
+    assert not any("cost" in k for k in ev) and o.live.problems(ev) == []
+    assert task.usage.agent("checker")["out"] == 40 and task.usage.total()["cache_read"] == 6000

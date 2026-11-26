@@ -118,6 +118,11 @@ async def main(shots):
         await pilot.pause(0.25)
         assert fake.app.mode == "ask" and "on (shift+tab)" not in str(app.query_one("#hints").render())
         print("approval modes: shift+tab cycles, hints show it")
+        fake.app.limits = {"five_hour": {"pct": 85, "resets": None}, "seven_day": {"pct": 50, "resets": None}}
+        await pilot.pause(0.3)
+        hints = str(app.query_one("#hints").render())
+        assert "5h 85% · week 50%" in hints and "$" not in hints  # the subscription's limits, in percent
+        fake.app.limits = None
         await pilot.pause(0.5)  # the toast's flash ends
         await pilot.press("space")
         assert fake.muted

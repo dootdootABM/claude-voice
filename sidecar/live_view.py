@@ -11,9 +11,15 @@ Jobs: each worker (scout, builder, reviewer) is a live block with its last steps
 orchestrator's milestones (plan approved, piece done, fresh orchestrator) are lines of their own, and a panel above the
 footer lists the workers still running.
 
+Models and usage: each worker's head names its model; the line above the footer shows the tokens read (and how much
+came from the cache) and written, the subscription's 5-hour and weekly limits and a job's usage cap (tokens and percent
+only, never money). Output tokens are an estimate (~) until the round's end settles them.
+
 Keys (on top of the output window's): e expand / collapse the result or worker under the cursor (the one nearest the
-middle of the window, marked with a bright ⎿ / ●) · enter open that worker on its own (esc goes back) · f follow new
-output on/off · G / End jump to the end and follow · scrolling up stops following · q close
+middle of the window, marked with a bright ⎿ / ●) · enter open that worker on its own (esc goes back) · a (or u) the
+agents pane: every agent with its model, state and usage, enter opens one · c the changes pane: every file change by
+file, labelled by agent, enter opens the worker that made it · f follow new output on/off · G / End jump to the end and
+follow · scrolling up stops following · q close
 """
 
 import difflib
@@ -23,13 +29,17 @@ import time
 from rich.console import Group
 from rich.style import Style
 from rich.text import Text
+from textual.color import Color as TColor
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.css.query import NoMatches
-from textual.widgets import Static
+from textual.style import Style as VisualStyle
+from textual.widgets import OptionList, Static
+from textual.widgets.option_list import Option
 
 import cvlog
 import live
 import show_output
+import usage
 from show_output import MiniOrb, OutputApp, Renderer, block_widget, gradient, show, text_key, tree
 
 PREVIEW_LINES = 3  # lines of a tool's output shown before it is expanded
@@ -51,6 +61,7 @@ APPROVED = {"user": "approved by you", "auto": "auto-approved", "step_checker": 
 REFUSED = {"user": "refused by you", "auto": "refused automatically", "step_checker": "refused by the plan check",
            "rules": "blocked by the job rules"}
 ENDED_OK = ("completed", "done")
+AGENT_WIDTHS = (6, 8, 8, 8, 8)  # the agents pane's number columns: calls, read, cached, out, time
 
 
 # ---- formatting --------------------------------------------------------------------------------------------------
@@ -65,6 +76,56 @@ def fmt_duration(s):
 def fmt_tokens(n):
     n = int(n or 0)
     return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
+
+
+def fmt_secs(s):
+    """A duration for a table that is redrawn as it runs: whole seconds under a minute."""
+    if s is None:
+        return ""
+    return f"{int(s)}s" if s < 60 else fmt_duration(s)
+
+
+def counts(ev):
+    """A usage / check event's token counts."""
+    return {f: int(ev.get(f) or 0) for f in usage.FIELDS}
+
+
+def render_usage(totals, limits, cap_pct, pal, now=None):
+    """The usage line: tokens read (and how much of it came from the cache) and written, the subscription's limits,
+    a job's usage cap. ~ marks an output estimate (a round still running). None when nothing is known yet."""
+    p = pal
+    dim = p.hex("dim")
+    parts = []
+    if totals:
+        t = totals.total()
+        seg = Text(f"{usage.fmt_tokens(usage.read_tokens(t))} read", style=dim)
+        if (c := usage.cache_pct(t)) is not None:
+            seg.append(f" · {c}% cached")
+        seg.append(f" · {'~' if totals.live else ''}{usage.fmt_tokens(t['out'])} out")
+        parts.append(seg)
+
+    def level(pct):
+        return f"bold {p.hex('error')}" if pct is not None and pct >= 100 else p.hex("error") if usage.warn(pct) else dim
+
+    if lims := usage.limit_parts(limits, now):
+        seg = Text()
+        for i, (text, pct) in enumerate(lims):
+            if i:
+                seg.append(" · ", style=dim)
+            seg.append(text, style=level(pct))
+        if (limits or {}).get("status") == "rejected":
+            seg.append(" · limit reached", style=level(100))
+        parts.append(seg)
+    if cap_pct is not None:
+        parts.append(Text(f"cap {cap_pct}%", style=level(cap_pct)))
+    if not parts:
+        return None
+    out = Text(no_wrap=True, overflow="ellipsis")
+    for i, seg in enumerate(parts):
+        if i:
+            out.append("  │  ", style=dim)
+        out.append_text(seg)
+    return out
 
 
 def short_path(path, cwd=None):
@@ -254,6 +315,17 @@ def result_summary(name, text, meta):
             n = meta["lines"]
             return f"Found {n} line{'s' * (n != 1)}"
     return None
+
+
+def diff_fold(rows, head, pal, preview, text=""):
+    """A Fold of numbered diff rows ((num, sign, text) from patch_rows / diff_changes) under head."""
+    width = max([len(str(n)) for n, _, _ in rows if n is not None] or [1])
+    return Fold(pal, head=head, rows=[DiffRow(n, s, x, width, pal) for n, s, x in rows], preview=preview, text=text)
+
+
+def diff_counts(rows):
+    """→ (lines added, lines removed) of diff rows."""
+    return sum(s == "+" for _, s, _ in rows), sum(s == "-" for _, s, _ in rows)
 
 
 def render_todos(inp, pal):
@@ -512,6 +584,7 @@ class SubAgent(Vertical):
         self.description = str(ev.get("summary") or "")
         self.brief, self.report, self.verdict = "", None, None
         self.status = None
+        self.model = None  # what it was set up with (subagent_start), then what it really ran on (usage)
         self.t0 = float(ev.get("ts") or time.time())
         self.tokens = self.tool_uses = self.ms = None
         self.recent = []  # [label, verdict or None] of its tool calls
@@ -541,7 +614,14 @@ class SubAgent(Vertical):
         self.agent = str(ev.get("name") or self.agent)
         self.description = str(ev.get("description") or self.description)
         self.brief = str(ev.get("brief") or self.brief)
+        self.model = self.model or ev.get("model")
         self.paint()
+
+    def ran_on(self, model):
+        """Its model, as the usage of its model calls names it."""
+        if model and model != self.model:
+            self.model = model
+            self.paint()
 
     def step(self, label):
         self.recent.append([label, None])
@@ -598,6 +678,8 @@ class SubAgent(Vertical):
         head.append(self.agent, style=f"bold {p.hex('foreground')}")
         if self.description:
             head.append(f"({self.description})", style=p.hex("foreground"))
+        if self.model:
+            head.append(f" · {usage.short_model(self.model)}", style=p.hex("dim"))
         show(self.head, head, text_key(head))
         if self.steps.display != self.expanded:
             self.steps.display = self.expanded
@@ -652,6 +734,18 @@ class SubAgent(Vertical):
         if on != self.cursor:
             self.cursor = on
             self.paint()
+
+
+class AgentList(OptionList):
+    """The agents pane's list. Its highlighted row is in the wallpaper palette (highlight, set by the app), not
+    Textual's block-cursor blue, whose CSS rule wins over a component style set from code."""
+
+    highlight = None  # a textual.style.Style
+
+    def get_visual_style(self, *component_classes, partial=False):
+        if self.highlight is not None and "option-list--option-highlighted" in component_classes:
+            return self.highlight
+        return super().get_visual_style(*component_classes, partial=partial)
 
 
 # ---- a stream of events drawn into one container ---------------------------------------------------------------
@@ -830,10 +924,12 @@ class Flow:
                 changes = diff_changes(name, target.ev.get("input"))
                 rows = [(None, s, x) for s, x in changes] if changes is not None else None
             if rows is not None:
-                width = max([len(str(n)) for n, _, _ in rows if n is not None] or [1])
                 head = diff_summary(name, rows, path, meta.get("created"))
-                drows = [DiffRow(n, s, x, width, p) for n, s, x in rows]
-                await self.put(target, Fold(p, head=head, rows=drows, preview=DIFF_LINES, text=text))
+                full = self is self.app.focus_flow  # a worker on its own: its diffs in full, as Claude Code shows them
+                await self.put(target, diff_fold(rows, head, p, EXPANDED_LINES if full else DIFF_LINES, text))
+                if self is self.app.flow:
+                    await self.app.changed({"path": path, "parent": target.ev.get("parent"), "ts": target.ev.get("ts"),
+                                            "rows": rows, "name": name, "created": meta.get("created"), "text": text})
                 return
         summary = None if err else result_summary(name, text, meta)
         if summary is not None:
@@ -888,12 +984,18 @@ class Flow:
 # ---- the app ---------------------------------------------------------------------------------------------------
 class LiveApp(OutputApp):
     CSS = OutputApp.CSS + """
-    #body, #focus { height: 1fr; padding: 1 2 0 2; }
-    #focus { display: none; }
-    #body > .item, #focus > .item { margin: 0 0 1 0; }
+    #body, #focus, #changes { height: 1fr; padding: 1 2 0 2; }
+    #focus, #changes, #agents { display: none; }
+    #body > .item, #focus > .item, #changes > .item { margin: 0 0 1 0; }
+    #changes .file { height: auto; }
+    #agents { height: 1fr; padding: 1 2 0 2; }
+    #agents-head, #agents-foot { height: auto; }
+    #agents-list { height: auto; max-height: 1fr; border: none; padding: 0; background: ansi_default; }
     #spin { height: 1; padding: 0 2; }
     #workers { height: auto; max-height: 6; padding: 0 2; }
+    #usage { height: 1; padding: 0 2; }
     """
+    PANES = ("body", "focus", "agents", "changes")
     BINDINGS = [  # the output window's keys, except that f follows here instead of paging, and esc goes back
         *(b for b in (show_output.Binding("space,pagedown", "page(1)", show=False) if b.action == "page(1)" else
                       show_output.Binding("q", "quit", "close") if b.action == "quit" else b
@@ -902,6 +1004,8 @@ class LiveApp(OutputApp):
         show_output.Binding("e", "expand", show=False),
         show_output.Binding("enter", "open_worker", show=False),
         show_output.Binding("f", "follow", show=False),
+        show_output.Binding("a,u", "side('agents')", show=False),
+        show_output.Binding("c", "side('changes')", show=False),
     ]
     POLL_S = 0.25
 
@@ -915,6 +1019,11 @@ class LiveApp(OutputApp):
         self.follow = True
         self.pinned = None
         self.flow = self.focus_flow = self.focus_sub = None
+        self.side = None  # "agents" or "changes" while one of those panes is shown
+        self.focus_from = None  # the pane a worker was opened from (esc goes back to it)
+        self.changes_flow = None
+        self.change_files = {}  # path → [its box, its heading, its changes], while the changes pane is drawn
+        self.agents_key = ()  # what the agents pane shows, to redraw it only when that changes
         self.reset_state()
         self._busy = False
         self._last_y = self._last_max = 0
@@ -933,6 +1042,12 @@ class LiveApp(OutputApp):
         self.n_events = 0
         self.job = False
         self.pieces = 0
+        self.usage = usage.Totals()  # tokens by agent: main, an Agent call's id, checker
+        self.limits = None  # the subscription's limits (a limits event)
+        self.cap_pct = None  # a job's usage cap used, in percent
+        self.main_model = None  # the main session's model (round_start); the usage events name the one that ran
+        self.checks = 0  # step checks so far
+        self.changes = []  # every file change, for the changes pane: {path, parent, ts, rows, name, created, text}
 
     def compose(self):
         with Horizontal(id="top"):
@@ -940,14 +1055,20 @@ class LiveApp(OutputApp):
             yield Static(id="titles")
         yield VerticalScroll(id="body")
         yield VerticalScroll(id="focus")
+        with Vertical(id="agents"):
+            yield Static(id="agents-head")
+            yield AgentList(id="agents-list")
+            yield Static(id="agents-foot")
+        yield VerticalScroll(id="changes")
         yield Static(id="spin")
         yield Static(id="workers")
+        yield Static(id="usage")
         yield Static(id="foot")
 
     async def on_mount(self):
         live.claim_window(self.key)
-        self.paint_scrollbars(self.query_one("#body"))
-        self.paint_scrollbars(self.query_one("#focus"))
+        for pane in ("#body", "#focus", "#changes", "#agents-list"):
+            self.paint_scrollbars(self.query_one(pane))
         await self.build()
         self.set_interval(self.POLL_S, self.poll)
         self.set_interval(0.1, self.tick)
@@ -960,13 +1081,40 @@ class LiveApp(OutputApp):
     # ---- following the file -------------------------------------------------------------------------------------
     @property
     def expandables(self):
+        if self.side == "changes":
+            return self.changes_flow.expandables if self.changes_flow else []
+        if self.side == "agents":
+            return []
         return (self.focus_flow or self.flow).expandables if self.flow else []
 
     def scroller(self):
+        if self.side == "agents":
+            return self.query_one("#agents-list", OptionList)
+        if self.side == "changes":
+            return self.query_one("#changes", VerticalScroll)
         return self.query_one("#focus" if self.focus_flow else "#body", VerticalScroll)
+
+    def show_pane(self, name):
+        """Show one of PANES (the others hidden) and give it the keyboard."""
+        for n in self.PANES:
+            w = self.query_one(f"#{n}")
+            if w.display != (n == name):
+                w.display = n == name
+        self.query_one("#agents-list" if name == "agents" else f"#{name}").focus()
+        self.pinned = None
+        self._last_y = self._last_max = 0  # another scroller now: start the scrolled-up check afresh
+
+    def paint_agents_list(self):
+        """The agents pane's highlighted row in the wallpaper palette, not Textual's blue."""
+        ol = self.query_one("#agents-list", AgentList)
+        ol.highlight = VisualStyle(background=TColor.parse(self.pal.tint("accent", 0.25)), bold=True)
+        ol._option_render_cache.clear()
+        ol.refresh()
 
     async def build(self):
         """Draw everything from the top (first start, a reset file, a palette change)."""
+        self.paint_agents_list()
+        await self.close_side()
         await self.close_focus()
         await self.query_one("#body").remove_children()
         self.reset_state()
@@ -992,6 +1140,7 @@ class LiveApp(OutputApp):
                 return  # the file is as we left it: nothing to read
             events, new = live.read_from(self.key, self.offset)
             if new < self.offset:  # the file was reset: start over
+                await self.close_side()
                 await self.close_focus()
                 await self.query_one("#body").remove_children()
                 self.reset_state()
@@ -1022,6 +1171,8 @@ class LiveApp(OutputApp):
             self.step = ""
             self.cwd = ev.get("cwd") or self.cwd
             self.title_text = self.title_text or str(ev.get("prompt", "")).strip().split("\n")[0]
+            self.main_model = ev.get("model") or self.main_model
+            self.job = self.job or ev.get("role") == "orchestrator"
         elif kind == "tool_use" and not nested:
             self.step = tool_label(ev, self.cwd)
         elif kind == "tokens":
@@ -1031,14 +1182,27 @@ class LiveApp(OutputApp):
             self.pieces += ev.get("what") == "piece_done"
         elif kind == "plan":
             self.step = "plan waiting for your approval" if ev.get("status") == "pending" else ""
+        elif kind == "usage":
+            self.usage.add(ev.get("parent") or "main", ev.get("msg"), {"model": ev.get("model"), **counts(ev)})
+            if (s := self.flow.subs.get(ev.get("parent"))) is not None:
+                s.ran_on(ev.get("model"))
+        elif kind == "check":
+            self.checks += 1
+            self.usage.add_exact("checker", ev.get("model"), counts(ev))
+        elif kind == "limits":
+            self.limits = {k: ev[k] for k in ("five_hour", "seven_day", "status") if ev.get(k) is not None}
         elif kind == "round_end":
             self.running, self.step = False, ""
             self.flow.end_round()
+            self.usage.settle(ev.get("model_usage") if isinstance(ev.get("model_usage"), dict) else None)
+            self.cap_pct = ev.get("cap_pct", self.cap_pct)
         elif kind == "task_closed":
             self.running, self.closed, self.step = False, True, ""
         await self.flow.apply(ev)
 
     def scroll_to_end(self):
+        if self.side:
+            return  # the agents and changes panes stay where you are in them
         try:
             body = self.scroller()
         except NoMatches:
@@ -1059,10 +1223,7 @@ class LiveApp(OutputApp):
             await self.focus_flow.apply({k: v for k, v in ev.items() if k != "parent"})
         if sub.report:
             await self.focus_flow.apply_text(focus, sub.report, mark="⎿")
-        self.query_one("#body").display = False
-        focus.display = True
-        focus.focus()
-        self.pinned = None
+        self.show_pane("focus")
         self.call_after_refresh(focus.scroll_home, animate=False)
 
     async def close_focus(self):
@@ -1070,12 +1231,199 @@ class LiveApp(OutputApp):
             return
         focus = self.query_one("#focus", VerticalScroll)
         await focus.remove_children()
-        focus.display = False
         self.focus_flow = self.focus_sub = None
-        body = self.query_one("#body")
-        body.display = True
-        body.focus()
-        self.pinned = None
+        self.focus_from = None
+        self.show_pane("body")
+
+    # ---- the agents and changes panes ---------------------------------------------------------------------------
+    async def open_side(self, name):
+        """The agents pane (every agent, its model and usage) or the changes pane (every diff, by file)."""
+        await self.close_focus()
+        await self.close_side()
+        self.side = name
+        if name == "agents":
+            self.agents_key = ()
+            self.refresh_agents()
+        else:
+            await self.build_changes()
+        self.show_pane(name)
+        if name == "changes":
+            self.call_after_refresh(self.query_one("#changes").scroll_home, animate=False)
+
+    async def close_side(self):
+        if self.side is None:
+            return
+        self.side = None
+        if self.changes_flow is not None:
+            await self.query_one("#changes").remove_children()
+            self.changes_flow, self.change_files = None, {}
+        self.show_pane("body")
+
+    def agent_entries(self):
+        """→ [(key, label, SubAgent or None)]: the main session, every worker numbered by kind in the order they
+        started (builder #2: the second builder), then the step checker."""
+        out = [("main", "orchestrator" if self.job else "main", None)]
+        seen = {}
+        for use, sub in (self.flow.subs.items() if self.flow else ()):
+            seen[sub.agent] = seen.get(sub.agent, 0) + 1
+            out.append((use, f"{sub.agent} #{seen[sub.agent]}", sub))
+        if self.checks:
+            out.append(("checker", "step checker", None))
+        return out
+
+    def agent_label(self, use):
+        if not use:
+            return "orchestrator" if self.job else "main"
+        return next((label for key, label, _ in self.agent_entries() if key == use), "agent")
+
+    def model_of(self, key, sub=None):
+        return self.usage.models.get(key) or (sub.model if sub else self.main_model if key == "main" else None)
+
+    def agent_row(self, key, label, sub):
+        p = self.pal
+        u = self.usage.agent(key)
+        if sub is not None:
+            state = "running" if sub.running else str(sub.status)
+            mark, colour = ("●", "accent2") if sub.running else (("✓", "accent3") if sub.status in ENDED_OK
+                                                                  else ("✗", "error"))
+            secs = sub.ms / 1000 if sub.ms else (time.time() - sub.t0 if sub.running else None)
+        elif key == "main":
+            state = "closed" if self.closed else ("working" if self.running else "idle")
+            mark, colour, secs = "●", "accent" if self.running else "dim", None
+        else:
+            state = f"{self.checks} check{'s' * (self.checks != 1)}"
+            mark, colour, secs = "◆", "accent2", None
+        cached = usage.cache_pct(u)
+        row = Text(no_wrap=True, overflow="ellipsis")
+        row.append(f"{mark} ", style=p.hex(colour))
+        row.append(f"{label:<15}", style=f"bold {p.hex('foreground')}")
+        row.append(f"{usage.short_model(self.model_of(key, sub)):<11}", style=p.hex("accent2"))
+        row.append(f"{state:<11}", style=p.hex("foreground" if sub is not None and sub.running else "dim"))
+        cells = [str(u["calls"]) if u["calls"] else "", usage.fmt_tokens(usage.read_tokens(u)) if u["calls"] else "",
+                 f"{cached}%" if cached is not None else "", usage.fmt_tokens(u["out"]) if u["calls"] else "",
+                 fmt_secs(secs)]
+        for cell, width in zip(cells, AGENT_WIDTHS):
+            row.append(cell.rjust(width), style=p.hex("foreground"))
+        return row
+
+    def agents_header(self):
+        p = self.pal
+        t = Text(no_wrap=True, overflow="ellipsis", style=f"bold {p.hex('dim')}")
+        t.append(f"  {'agent':<15}{'model':<11}{'state':<11}")
+        for name, width in zip(("calls", "read", "cached", "out", "time"), AGENT_WIDTHS):
+            t.append(name.rjust(width))
+        return t
+
+    def agents_footer(self):
+        p = self.pal
+        tot = self.usage.total()
+        lines = [Text()]
+        t = Text(no_wrap=True, overflow="ellipsis", style=p.hex("dim"))
+        t.append(f"  {'all':<37}", style=f"bold {p.hex('foreground')}")
+        cached = usage.cache_pct(tot)
+        for cell, width in zip(("", usage.fmt_tokens(usage.read_tokens(tot)), f"{cached}%" if cached is not None
+                                else "", ("~" if self.usage.live else "") + usage.fmt_tokens(tot["out"]), ""),
+                               AGENT_WIDTHS):
+            t.append(cell.rjust(width), style=p.hex("foreground"))
+        lines.append(t)
+        if line := render_usage(None, self.limits, self.cap_pct, p):
+            lines.append(Text("  ").append_text(line))
+        lines.append(Text("  per agent: estimates while they run · all: exact once a round ends (~ until then)",
+                          style=p.hex("dim")))
+        return Group(*lines)
+
+    def refresh_agents(self):
+        """Draw the agents pane, only where it changed; the highlighted row stays."""
+        entries = self.agent_entries()
+        rows = [(key, self.agent_row(key, label, sub)) for key, label, sub in entries]
+        ol = self.query_one("#agents-list", OptionList)
+        key = tuple((k, text_key(r)) for k, r in rows)
+        if key == self.agents_key:
+            return
+        ids = [k for k, _ in rows]
+        if [k for k, _ in self.agents_key] == ids:
+            for k, r in rows:
+                ol.replace_option_prompt(k, r)
+        else:
+            was = ol.highlighted
+            ol.set_options([Option(r, id=k) for k, r in rows])
+            ol.highlighted = min(was, len(rows) - 1) if was is not None else 0
+        self.agents_key = key
+        show(self.query_one("#agents-head", Static), self.agents_header(), "head")
+        foot = self.agents_footer()
+        show(self.query_one("#agents-foot", Static), foot, tuple(map(text_key, foot.renderables)))
+
+    async def on_option_list_option_selected(self, event):
+        if event.option_list.id != "agents-list":
+            return super().on_option_list_option_selected(event)
+        key = event.option.id
+        sub = self.flow.subs.get(key) if self.flow else None
+        if sub is not None:
+            await self.close_side()
+            await self.open_focus(sub)
+            self.focus_from = "agents"
+        elif key == "main":
+            await self.close_side()
+            if self.follow:
+                self.call_after_refresh(self.scroll_to_end)
+        else:
+            self.toast("the step checker's verdicts are on each worker's steps")
+
+    async def changed(self, ch):
+        """A file change (Flow.tool_result of the main flow): kept for the changes pane, and drawn if it's open."""
+        self.changes.append(ch)
+        if self.side == "changes" and self.changes_flow is not None:
+            await self.add_change(ch)
+
+    async def build_changes(self):
+        root = self.query_one("#changes", VerticalScroll)
+        await root.remove_children()
+        self.changes_flow, self.change_files = Flow(self, root), {}
+        if not self.changes:
+            await self.changes_flow.put(root, Line(Text("No file changes yet.", style=self.pal.hex("dim"))))
+        for ch in self.changes:
+            await self.add_change(ch)
+
+    async def add_change(self, ch):
+        p, flow = self.pal, self.changes_flow
+        if not self.change_files and flow.root.children:  # "No file changes yet."
+            await flow.root.remove_children()
+        f = self.change_files.get(ch["path"])
+        if f is None:
+            head = Line()
+            box = Vertical(head, classes="file")
+            await flow.put(flow.root, box)
+            f = self.change_files[ch["path"]] = [box, head, []]
+        f[2].append(ch)
+        f[1].update(self.file_head(ch["path"], f[2]))
+        added, removed = diff_counts(ch["rows"])
+        label = Text(no_wrap=True, overflow="ellipsis")
+        label.append(self.agent_label(ch.get("parent")), style=f"bold {p.hex('accent2')}")
+        when = time.strftime("%H:%M", time.localtime(ch["ts"])) if ch.get("ts") else ""
+        label.append(f"{' · ' + when if when else ''} · ", style=p.hex("dim"))
+        label.append(f"+{added}", style=p.hex("accent3"))
+        label.append(" ")
+        label.append(f"−{removed}", style=p.hex("error"))
+        if ch.get("name") == "Write" and (ch.get("created") or not removed):
+            label.append(" · new file" if ch.get("created") else " · written", style=p.hex("dim"))
+        fold = diff_fold(ch["rows"], label, p, EXPANDED_LINES, ch.get("text", ""))
+        fold.change = ch
+        await flow.put(f[0], fold)
+
+    def file_head(self, path, changes):
+        p = self.pal
+        added = sum(diff_counts(c["rows"])[0] for c in changes)
+        removed = sum(diff_counts(c["rows"])[1] for c in changes)
+        who = list(dict.fromkeys(self.agent_label(c.get("parent")) for c in changes))
+        t = Text(no_wrap=True, overflow="ellipsis")
+        t.append("▍ ", style=p.hex("accent"))
+        t.append(str(path), style=f"bold {p.hex('foreground')}")
+        t.append("  ")
+        t.append(f"+{added}", style=p.hex("accent3"))
+        t.append(" ")
+        t.append(f"−{removed}", style=p.hex("error"))
+        t.append(f" · {', '.join(who)}", style=p.hex("dim"))
+        return t
 
     # ---- header, spinner, workers, footer -----------------------------------------------------------------------
     def tick(self):
@@ -1087,8 +1435,8 @@ class LiveApp(OutputApp):
     def _tick(self):
         p = self.pal
         body = self.scroller()
-        if self.follow and body.scroll_y < self._last_y and body.max_scroll_y >= self._last_max:
-            self.follow = False  # the user scrolled up
+        if self.follow and not self.side and body.scroll_y < self._last_y and body.max_scroll_y >= self._last_max:
+            self.follow = False  # the user scrolled up (in the log: the agents and changes panes don't count)
         self._last_y, self._last_max = body.scroll_y, body.max_scroll_y
         blink_on = int(time.monotonic() * 2) % 2 == 0
         for flow in filter(None, (self.flow, self.focus_flow)):
@@ -1106,6 +1454,14 @@ class LiveApp(OutputApp):
         if workers:
             lines = [self.worker_line(s) for s in workers]
             show(panel, Group(*lines), tuple(map(text_key, lines)))
+        line = render_usage(self.usage, self.limits, self.cap_pct, p)
+        panel = self.query_one("#usage", Static)
+        if panel.display != (line is not None):
+            panel.display = line is not None
+        if line is not None:
+            show(panel, line, text_key(line))
+        if self.side == "agents":
+            self.refresh_agents()
         titles = self.titles(workers)
         show(self.query_one("#titles", Static), Group(Text(), *titles), tuple(map(text_key, titles)))
         cur = self.cursor_widget()
@@ -1130,24 +1486,38 @@ class LiveApp(OutputApp):
         p = self.pal
         title_text = self.focus_sub.agent + (f" · {self.focus_sub.description}" if self.focus_sub.description else "") \
             if self.focus_sub else (self.title_text[:80] or self.key)
+        if self.side == "agents":
+            title_text = "Agents"
+        elif self.side == "changes":
+            n, files = len(self.changes), len({c["path"] for c in self.changes})
+            title_text = f"Changes · {files} file{'s' * (files != 1)} · {n} edit{'s' * (n != 1)}"
         title = gradient(title_text, p.rgb("accent"), p.rgb("accent2"), "bold")
         state = "task closed" if self.closed else ("working" if self.running else "idle")
-        bits = [self.key] + (["job"] if self.job else []) + [state]
+        model = usage.short_model(self.model_of("main"))
+        bits = [self.key] + (["job"] if self.job else []) + ([model] if model else []) + [state]
         if self.pieces:
             bits.append(f"{self.pieces} piece{'s' * (self.pieces != 1)} done")
         if workers:
             bits.append(f"{len(workers)} worker{'s' * (len(workers) != 1)} running")
         if self.focus_sub:
-            bits = [self.key, "worker", "running" if self.focus_sub.running else self.focus_sub.status, "esc back"]
+            sub = self.focus_sub
+            model = usage.short_model(sub.model)
+            bits = [self.key, "worker"] + ([model] if model else []) + [
+                "running" if sub.running else sub.status, "esc back"]
         return title, Text(" · ".join(bits), style=p.hex("dim"))
 
     def hint(self):
+        dim = self.pal.hex("dim")
+        if self.side == "agents":
+            return Text("⏎ open · c changes · esc back · q close", style=dim)
+        if self.side == "changes":
+            return Text("⏎ open its worker · a agents · ↑↓ scroll · esc back · q close", style=dim)
         if self.focus_flow:
-            return Text("esc back · e expand · ↑↓ scroll · q close", style=self.pal.hex("dim"))
+            return Text("esc back · e expand · a agents · ↑↓ scroll · q close", style=dim)
         worker = isinstance(self.cursor_widget(), SubAgent)
         return Text(("following" if self.follow else "paused · G follows") + " · e expand"
-                    + (" · ⏎ open worker" if worker else "") + " · f follow · ↑↓ scroll · q close",
-                    style=self.pal.hex("dim"))
+                    + (" · ⏎ open worker" if worker else "") + " · a agents · c changes · f follow · q close",
+                    style=dim)
 
     def update_foot(self):
         try:
@@ -1175,7 +1545,7 @@ class LiveApp(OutputApp):
     def visible_expandables(self):
         body = self.scroller()
         return [w for w in self.expandables if w.is_attached and w.region.height and w.region.overlaps(body.region)
-                and w.expandable]
+                and (w.expandable or self.side == "changes")]  # changes: every diff can be picked, to open its worker
 
     def cursor_widget(self):
         """The expandable under the cursor: the pinned one, else the one nearest the middle of the window."""
@@ -1199,14 +1569,36 @@ class LiveApp(OutputApp):
 
     async def action_open_worker(self):
         w = self.cursor_widget()
-        if isinstance(w, SubAgent) and self.focus_flow is None:
+        if self.side == "changes":
+            sub = self.flow.subs.get((getattr(w, "change", None) or {}).get("parent"))
+            if sub is None:
+                self.toast("no change here" if w is None else "the main session made this one")
+                return
+            await self.close_side()
+            await self.open_focus(sub)
+            self.focus_from = "changes"
+        elif isinstance(w, SubAgent) and self.focus_flow is None:
             await self.open_focus(w)
         else:
             self.toast("no worker here" if self.focus_flow is None else "esc goes back")
 
+    async def action_side(self, name):
+        """a / c: the agents or changes pane; the same key again goes back."""
+        if self.side == name:
+            await self.close_side()
+        else:
+            await self.open_side(name)
+
     async def action_back(self):
         if self.focus_flow is not None:
+            back = self.focus_from
             await self.close_focus()
+            if back:
+                await self.open_side(back)
+            elif self.follow:
+                self.call_after_refresh(self.scroll_to_end)
+        elif self.side is not None:
+            await self.close_side()
             if self.follow:
                 self.call_after_refresh(self.scroll_to_end)
         else:
@@ -1222,21 +1614,26 @@ class LiveApp(OutputApp):
         self.toast_text, self.toast_until = text, time.monotonic() + 2
 
     def action_scroll(self, n):
+        if self.side == "agents":  # j / k move the highlight, like ↑ ↓
+            ol = self.query_one("#agents-list", OptionList)
+            ol.action_cursor_down() if n > 0 else ol.action_cursor_up()
+            return
         self.pinned = None
-        if n < 0:
+        if n < 0 and not self.side:
             self.follow = False
         self.scroller().scroll_relative(y=n, animate=False)
 
     def action_page(self, n):
         self.pinned = None
-        if n < 0:
+        if n < 0 and not self.side:
             self.follow = False
         body = self.scroller()
         body.scroll_relative(y=n * max(body.size.height - 2, 1), animate=False)
 
     def action_edge(self, end):
         self.pinned = None
-        self.follow = bool(end)
+        if not self.side:
+            self.follow = bool(end)
         body = self.scroller()
         body.scroll_end(animate=False) if end else body.scroll_home(animate=False)
 

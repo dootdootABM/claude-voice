@@ -7,7 +7,8 @@ That keeps working across a cv restart (a restarted task appends to the same fil
 Event schema (version 1). Every event has:  v (1), ts (unix seconds), kind. Events produced inside a subagent also
 carry  parent (the tool_use id of the Agent call that started it) and agent (its type: scout, builder, reviewer).
 
-  round_start    prompt, queued, cwd?     the request sent to the task; queued=true when it arrived mid-round
+  round_start    prompt, queued, cwd?,    the request sent to the task; queued=true when it arrived mid-round.
+                 model?, role?            model: the main session's; role: orchestrator (a job) or backend
   text           text                     one assistant text block (the claude stream gives whole blocks, not deltas)
   tool_use       id, name, summary,       a tool call. summary is short ("git diff --stat", "sidecar/audio.py");
                  input?, subagent_type?   input (the full tool input) is only given for Edit, MultiEdit, Write,
@@ -21,7 +22,7 @@ carry  parent (the tool_use id of the Agent call that started it) and agent (its
   permission     tool, summary,           a permission request and its outcome. decision: approved | refused;
                  decision, by, reason?    by: user | auto | step_checker | rules (a job rule) | read_only
   subagent_start id, name, description,   a worker started (id is Claude Code's task id; parent is the Agent call).
-                 parent, brief?           brief: the prompt it was given (jobs)
+                 parent, brief?, model?   brief: the prompt it was given (jobs); model: the one it was set up with
   progress       id, step, tokens?,       a running subagent's latest step and totals so far
                  tool_uses?, ms?
   subagent_end   id, name, status,        it finished (completed, failed, stopped, ...), with its totals when known
@@ -33,11 +34,21 @@ carry  parent (the tool_use id of the Agent call that started it) and agent (its
   plan           id, status, text?,       a plan for the user's approval (id: its decision id). status: pending
                  note?                    (with the full text) | approved | declined (note: the user's changes).
                                           Kept across a cv restart: a restored pending plan is answered later
-  round_end      duration_s, turns, ok,   the round's result
-                 out_tokens?
+  usage          msg, model?, in,         one model call (an assistant message): input tokens new / read from the
+                 cache_read, cache_write, cache / written to it, and output (an estimate until the round ends, see
+                 out                      usage.py). Logged when a message is first seen and again as its output
+                                          grows; the viewer keeps the latest per msg. parent / agent as above
+  limits         five_hour?, seven_day?,  the subscription's limits: {pct (0-100), resets (unix), status} each, and
+                 status?                  the overall status (allowed, allowed_warning, rejected). Only when changed
+  check          model?, in, cache_read,  one step check (orchestrator.run_checker): its exact usage and its answer
+                 cache_write, out, allow?
+  round_end      duration_s, turns, ok,   the round's result. model_usage: the round's exact usage per model,
+                 out_tokens?,             subagents included ({model: {in, cache_read, cache_write, out}});
+                 model_usage?, cap_pct?   cap_pct: how much of a job's usage cap is used, in percent
   task_closed    (none)                   the task was closed; the live file goes once its window is gone
 
-Fields marked ? and the kinds thinking, progress, tokens, job and plan came later; a viewer draws a log without them.
+Fields marked ? and the kinds thinking, progress, tokens, job, plan, usage, limits and check came later; a viewer
+draws a log without them.
 
 The <task-id> in the file names is the task's live_key (agents.Task: id plus a per-instance uid), so a new task that
 reuses an id never shares a file or window with an older one.
@@ -73,6 +84,9 @@ KINDS = {
     "tokens": ("out",),
     "job": ("what",),
     "plan": ("id", "status"),
+    "usage": ("msg", "in", "cache_read", "cache_write", "out"),
+    "limits": (),
+    "check": ("in", "cache_read", "cache_write", "out"),
     "round_end": ("duration_s", "turns"),
     "task_closed": (),
 }

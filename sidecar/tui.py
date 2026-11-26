@@ -27,6 +27,7 @@ import orb
 import platform_util
 import ptt
 import ptt_keys
+import usage
 from agents import RESTART_EXIT
 from engine import Engine, StartupError, make_parser, parse_args
 from theme import Theme
@@ -362,11 +363,38 @@ class VoiceApp(App):
             status.append(words, style=self._hex("foreground" if state in ("talking", "waiting") else "dim"))
             if detail:
                 status.append(f" · {detail[:60]}", style=self._hex("dim"))
-        key = (status.plain, str(status.spans), hints, self.theme_.mtime)
+        use = self.usage_hint()
+        key = (status.plain, str(status.spans), hints, use and (use.plain, str(use.spans)), self.theme_.mtime)
         if key != getattr(self, "_status_key", None):  # repaint only when it changed
             self._status_key = key
             self.query_one("#status", Static).update(status)
-            self.query_one("#hints", Static).update(Text(hints, style=f"{self._hex('dim')} dim", justify="center"))
+            line = Text(justify="center", no_wrap=True, overflow="ellipsis")
+            line.append(hints, style=f"{self._hex('dim')} dim")
+            if use is not None:
+                line.append("  │  " if hints else "", style=f"{self._hex('dim')} dim")
+                line.append_text(use)
+            self.query_one("#hints", Static).update(line)
+
+    def usage_hint(self):
+        """5h 23% · week 50% · 2 tasks 1.4M tokens: the subscription's limits and what the running tasks have used
+        (tokens read and written), or None before anything is known. Tokens only, never money."""
+        app = getattr(self.engine, "app", None)
+        limits = getattr(app, "limits", None)
+        running = [t for t in (getattr(app, "tasks", None) or {}).values()
+                   if getattr(t, "active", False) and getattr(t, "usage", None)]
+        dim = f"{self._hex('dim')} dim"
+        out = Text()
+        for key, label in usage.WINDOWS:
+            w = (limits or {}).get(key)
+            if w:
+                if out:
+                    out.append(" · ", style=dim)
+                out.append(f"{label} {w['pct']}%", style=self._hex("error") if usage.warn(w["pct"]) else dim)
+        if running:
+            n = sum(usage.read_tokens(tot) + tot["out"] for tot in (t.usage.total() for t in running))
+            out.append(f"{' · ' if out else ''}{len(running)} task{'s' * (len(running) != 1)} "
+                       f"{usage.fmt_tokens(n)} tokens", style=dim)
+        return out or None
 
     def _hex(self, role):
         return self.theme_.hex(role)

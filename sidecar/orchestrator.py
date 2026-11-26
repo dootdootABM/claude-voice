@@ -35,8 +35,10 @@ import time
 
 import config
 import cvlog
+import live
 import platform_util
 import sessions
+import usage
 from claude_proto import subscription_env
 from agents import SHELL_TOOLS, prompt_note, Backend, STATE_DIR, Task, decided_by, describe_tool, risk, checker_may_judge
 
@@ -224,7 +226,21 @@ async def run_checker(task, ask, log_key, what, context=""):
         return None, ""
     ok, reason = verdict.get("allow"), verdict.get("reason", "")
     cvlog.log.event(f"{log_key}:check", f"{what} -> {ok} ({reason})")
+    log_check(task, res, ok)
     return (bool(ok) if isinstance(ok, bool) else None), reason
+
+
+def log_check(task, res, ok):
+    """One step check's exact usage: into the task's totals and its live log (a check event). Never raises."""
+    try:
+        per_model = usage.model_usage(res.get("modelUsage"))
+        model = next(iter(per_model), None) or config.get()["models"]["checker"]
+        u = {f: sum(m.get(f, 0) for m in per_model.values()) for f in usage.FIELDS}
+        if hasattr(task, "usage"):
+            task.usage.add_exact("checker", model, u)
+        live.emit(task.live_key, "check", model=model, allow=ok if isinstance(ok, bool) else None, **u)
+    except Exception as e:  # noqa: BLE001 - usage bookkeeping must never fail a check
+        cvlog.log.event("check-usage:error", repr(e))
 
 
 def state_dir(project_dir):
@@ -273,7 +289,14 @@ class JobBackend(Backend):
     def _extra_args(self):
         scout = config.get()["models"]["scout"] or self.task.model  # read-only work: a cheaper model does
         agents = {k: {**v, "model": scout if k == "scout" else self.task.model} for k, v in AGENTS.items()}
+        self.agent_models = {k: v["model"] for k, v in agents.items()}
         return ["--agents", json.dumps(agents)]
+
+    def _agent_model(self, name):
+        return getattr(self, "agent_models", {}).get(name)
+
+    def _cap_pct(self):
+        return round(100 * self.spent / self.task.budget) if getattr(self.task, "budget", None) else None
 
     def _tools(self):
         return {**super()._tools(),
