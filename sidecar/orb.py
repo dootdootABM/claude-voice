@@ -3,6 +3,7 @@
 render_arrays(...) is a pure function of the state, a smoothed sound level and the time, so it's cheap to test.
 The radius breathes, swells with sound and wobbles a little; the edge is dithered so it looks soft;
 colour is a radial gradient from the theme with a highlight, a rotating band while thinking, and orbiting dots while work runs in the background.
+During a dialogue with a skill (the direct line) a dashed ring circles it instead, turning while the skill works.
 """
 
 import functools
@@ -53,17 +54,23 @@ STATES = {
 _MAX_SWELL = max(c["swell"] for c in STATES.values())  # the most any state swells, to leave room for it
 
 
-def render_arrays(state, energy, t, cols, rows, colors, fade=1.0):
+RING_DASHES = 14  # dashes in the dialogue ring
+
+
+def render_arrays(state, energy, t, cols, rows, colors, fade=1.0, ring=None):
     """→ (bits, rgb): braille bits per cell (rows×cols, 0 = blank) and colours (rows×cols×3, uint8).
 
     Everything is vectorized, and colours are snapped to QUANT steps per channel so neighbouring cells share a
     colour: the UI can then draw long runs with one style, which keeps both Python and the terminal light.
+    ring: "spin" or "still" draws the dialogue ring (turning or not); None draws none.
     """
     cfg = STATES.get(state, STATES["listening"])
     W, H = cols * 2, rows * 4
     cx, cy = (W - 1) / 2, (H - 1) / 2
     room = min(W, H) / 2 * 0.92 / (1 + _MAX_SWELL + 0.08)  # leave space to swell
-    if state == "working":
+    if ring:
+        room *= 0.78  # leave space for the ring, clear of the orb even when it swells with speech
+    elif state == "working":
         room *= 0.86  # leave space for the orbiting dots
     energy = max(0.0, min(1.0, energy))
 
@@ -76,7 +83,11 @@ def render_arrays(state, energy, t, cols, rows, colors, fade=1.0):
     rim = np.clip((r - d) / edge, 0, 1)  # 1 inside, fading to 0 across the rim
     on = rim > _BAYER_TILE(H, W) * 0.999
 
-    if state == "working":  # three small dots orbiting the orb
+    if ring:  # a dashed circle: you're talking to a skill, not to cv
+        R = room * 1.65
+        turn = t * 0.9 if ring == "spin" else 0.0
+        on |= (np.abs(d - R) < 0.9) & (np.cos(RING_DASHES * (theta - turn)) > 0.15)
+    elif state == "working":  # three small dots orbiting the orb
         R = room * 1.32
         for k in range(3):
             a = t * 1.3 + k * 2 * math.pi / 3
@@ -102,6 +113,8 @@ def render_arrays(state, energy, t, cols, rows, colors, fade=1.0):
         outer = outer + (C["accent3"] - outer) * (0.35 + 0.35 * math.sin(2 * math.pi * t / cfg["period"]))
     elif state == "waking":
         bright *= 0.6
+    if ring and state != "muted":
+        outer = outer + (C["accent3"] - outer) * 0.3  # the edge leans toward the ring's colour
 
     rgb = inner + (outer - inner) * u ** 1.2
     if state != "muted":

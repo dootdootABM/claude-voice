@@ -389,6 +389,7 @@ class Tts:
         self.synthesizing = False
         self.hold = asyncio.Event()  # set while the user is talking: don't start new sentences
         self.on_play = None  # one-shot callback(speaker) when the next clip is handed to the player (latency readout)
+        self.speaker = ""  # whose clip went to the player last (see speaking_as)
         self._worker = asyncio.create_task(self._run())
 
     def style(self, voice):
@@ -416,6 +417,18 @@ class Tts:
     def speaking(self):
         return self.player.busy or self.synthesizing or not self.queue.empty()
 
+    @property
+    def speaking_as(self):
+        """Who the speech playing now belongs to ("haiku", "skill:<name>", …), or "" when nothing plays."""
+        return self.speaker if self.speaking else ""
+
+    def _handed(self, speaker):
+        """A clip of `speaker`'s went to the player: remember whose voice is on, and fire the one-shot on_play."""
+        self.speaker = speaker
+        if self.on_play:
+            cb, self.on_play = self.on_play, None
+            cb(speaker)
+
     async def _run(self):
         loop = asyncio.get_running_loop()
         while True:
@@ -438,9 +451,7 @@ class Tts:
                 # back to back they ran together.
                 pause = SENTENCE_PAUSE_S if text.rstrip().endswith((".", "!", "?")) else CLAUSE_PAUSE_S
                 self.player.play(np.concatenate([audio, np.zeros(int(pause * TTS_SR), dtype=np.float32)]))
-                if self.on_play:
-                    cb, self.on_play = self.on_play, None
-                    cb(speaker)
+                self._handed(speaker)
 
 
 SENTENCE_PAUSE_S, CLAUSE_PAUSE_S = 0.25, 0.1  # Kokoro's own pauses after a sentence and after a clause

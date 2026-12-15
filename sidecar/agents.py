@@ -806,6 +806,7 @@ class Task:
         self.handed_back = ""
         self.go_ahead_words = set()  # a job's go-ahead, kept for a hand-back to a quick task
         self.last_asked = ""  # the user's latest request to it, so Haiku can tell a follow-up from a new topic
+        self.skill_seen = ""  # the skill it last loaded itself (Skill tool), for the orb's skill badge
         self.last_result = ""
         self.output = ""  # file with the latest round's full result (see Backend._save_output)
         self.show_next = False  # open the output window when this round finishes
@@ -1033,6 +1034,22 @@ class App:
                 self.close_dialogue()
             return None
         return t
+
+    def skill_activity(self):
+        """What the orb's skill badge shows: [{"task", "skill", "kind"}], kind conversation (the direct line, in any
+        state), needs you (a decision of its is waiting) or working. The dialogue first, then by task id; a one-off
+        skill task that finished its round isn't listed."""
+        out = []
+        talk = self.dialogue_task
+        if talk:
+            out.append({"task": talk.id, "skill": talk.skill or talk.skill_seen or talk.title, "kind": "conversation"})
+        waiting = {d.task.id for d in self.decisions if getattr(d, "task", None) is not None}
+        for t in sorted(self.tasks.values(), key=lambda t: (len(t.id), t.id)):
+            name = t.skill or t.skill_seen
+            if t is talk or not name or not t.active:
+                continue
+            out.append({"task": t.id, "skill": name, "kind": "needs you" if t.id in waiting else "working"})
+        return out
 
     def open_dialogue(self, task):
         if self.dialogue == task.id:
@@ -1371,13 +1388,14 @@ class Front:
             self.app.ui.agent("haiku", s)
             self.app.tts.say(s, voice(), "haiku")
 
-    def speak_direct(self, text):
-        """Read out a dialogue task's reply as it is (no Haiku turn). Same voice and same place on screen as Haiku's
-        own replies, so it sounds and reads like one assistant; the status line says a dialogue is on."""
+    def speak_direct(self, text, skill="skill"):
+        """Read out a dialogue task's reply as it is (no Haiku turn), in the same voice, so it sounds like one
+        assistant. The transcript and the orb's status line name the skill as the speaker."""
+        who = f"skill:{skill}"
         splitter = SentenceSplitter()
         for s in splitter.feed(text) + splitter.flush():
-            self.app.ui.agent("haiku", s)
-            self.app.tts.say(s, voice(), "haiku")
+            self.app.ui.agent(who, s)
+            self.app.tts.say(s, voice(), who)
 
     def _on_event(self, ev):
         if ev.get("type") == "rate_limit_event":
@@ -2341,12 +2359,21 @@ class Backend:
                         if line := line.strip():
                             self.app.ui.dim(f"  {self.task.id} │ {line[:160]}")
                 elif block.get("type") == "tool_use":
+                    if block["name"] == "Skill" and not ev.get("parent_tool_use_id"):
+                        self._saw_skill(str((block.get("input") or {}).get("skill") or ""))
                     verb, target, _ = describe_tool(block["name"], block.get("input", {}))
                     self.app.ui.dim(f"  {self.task.id} │ ⚙ {verb} {target}")
                     if block["name"] not in ("Read", "Glob", "Grep", "ToolSearch", "TodoWrite"):
                         self.task.digest.append(f"{verb} {target}"[:100])  # Haiku answers "how's it going" from it
         elif t == "_stderr" and ev["text"].strip():
             self.app.ui.dim(f"  {self.task.id} │ stderr: {ev['text'][:160]}")
+
+    def _saw_skill(self, name):
+        """The task loaded a skill itself (cv's own skill tasks do too): the orb's badge shows it while it works."""
+        name = name.strip().lstrip("/")
+        if name and name != self.task.skill_seen:
+            self.task.skill_seen = name
+            self.app.ui.status(f"{self.task.id}: using the {name} skill")
 
     async def _results(self):
         """One result per round of work. The session stays open afterwards so follow-ups keep the context."""
@@ -2421,7 +2448,7 @@ class Backend:
             return False
         if not ended:
             self.app.open_dialogue(t)
-        self.app.front.speak_direct(line)
+        self.app.front.speak_direct(line, t.skill or "skill")
         self.app.note_dialogue(t, f"it said: {line[:300]}")
         if ended:
             t.dialogue = False
@@ -2489,4 +2516,6 @@ def describe_tool(name, inp):
         return "search the web for", repr(inp.get("query", "")), ""
     if name in ("Read", "Glob", "Grep"):
         return name.lower(), fp or inp.get("pattern", ""), json.dumps(inp)[:300]
+    if name == "Skill":
+        return "use the skill", inp.get("skill", ""), inp.get("args", "")
     return f"use {name}", "", json.dumps(inp, indent=1)[:600]

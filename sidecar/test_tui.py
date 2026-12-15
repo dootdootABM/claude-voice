@@ -22,7 +22,10 @@ class FakeEngine:
         self.typed_lines, self.keys, self.stopped = [], [], 0
         self.decisions = collections.deque()
         self.tasks = {}
-        self.app = types.SimpleNamespace(pending=None, decisions=self.decisions, tasks=self.tasks)
+        self.skills = []  # what App.skill_activity would return
+        self.app = types.SimpleNamespace(pending=None, decisions=self.decisions, tasks=self.tasks, dialogue=None,
+                                         dialogue_task=None, skill_activity=lambda: list(self.skills))
+        self.tts = types.SimpleNamespace(speaking_as="")
         self.shut = False
         self.input_mode, self.ptt_calls = "always_listening", []
 
@@ -84,6 +87,31 @@ async def main(shots):
         print("speaking:", ascii(await shot("4-speaking")))
         fake.state = "thinking"
         print("thinking:", ascii(await shot("5-thinking")))
+
+        skill = app.query_one("#skill")
+        assert not skill.has_class("shown")  # no skill in use: no badge line
+        talk = types.SimpleNamespace(active=False, id="t3")
+        fake.app.dialogue, fake.app.dialogue_task = "t3", talk
+        fake.skills = [{"task": "t3", "skill": "proposal-ideate", "kind": "conversation"}]
+        fake.state, fake.tts.speaking_as = "speaking", "skill:proposal-ideate"
+        status = await shot("5b-skill-speaking")
+        print("skill speaking:", ascii(status))
+        assert status == "proposal-ideate speaking", status
+        assert skill.has_class("shown") and "talking with proposal-ideate" in str(skill.render())
+        fake.tts.speaking_as = "haiku"
+        assert await shot("5c-cv-speaking") == "cv speaking"
+        talk.active = True  # the skill works on its reply: the ring turns
+        fake.state = "listening"
+        await shot("5d-skill-working")
+        fake.app.dialogue = fake.app.dialogue_task = None
+        fake.skills = [{"task": "t4", "skill": "proposal-check", "kind": "working"}]
+        await shot("5e-one-off-skill")
+        assert "proposal-check · working" in str(skill.render())
+        fake.skills = []
+        await shot("5f-no-skill")
+        assert not skill.has_class("shown")
+        fake.tts.speaking_as = ""
+        fake.state = "thinking"
 
         d = types.SimpleNamespace(kind="tool", title="t1-step2 · run cargo test", body="$ cargo test", task=None)
         fake.app.pending = d

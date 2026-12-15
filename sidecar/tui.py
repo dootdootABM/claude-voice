@@ -93,7 +93,8 @@ class Orb(Widget):
         self.energy += (target - self.energy) * (0.45 if target > self.energy else 0.12)  # fast attack, slow decay
         t = now - self.t0
         cols, rows = max(4, self.size.width), max(2, self.size.height)
-        bits, rgb = orb.render_arrays(state, self.energy, t, cols, rows, self.voice.theme_.colors, min(1.0, t / 1.5))
+        bits, rgb = orb.render_arrays(state, self.energy, t, cols, rows, self.voice.theme_.colors, min(1.0, t / 1.5),
+                                      ring=dialogue_ring(getattr(e, "app", None)))
         key = hash((bits.tobytes(), rgb.tobytes()))
         if key == self.last_key:
             return  # nothing moved (e.g. muted): skip the repaint entirely
@@ -130,6 +131,36 @@ class Orb(Widget):
         return self.text
 
 
+def dialogue_ring(app):
+    """The orb's ring during a dialogue: "spin" while the skill works, "still" while it waits for you, else None."""
+    t = getattr(app, "dialogue_task", None) if getattr(app, "dialogue", None) else None
+    if t is None:
+        return None
+    return "spin" if getattr(t, "active", False) else "still"
+
+
+def skill_badge(items, hexes):
+    """The line under the orb naming the skills in use (App.skill_activity), or None when there are none.
+    hexes: role → colour, e.g. Theme.hex."""
+    if not items:
+        return None
+    names = [i["skill"] for i in items]
+    out = Text(justify="center", no_wrap=True, overflow="ellipsis")
+    for n, item in enumerate(items):
+        if n:
+            out.append("   ")
+        label = item["skill"] + (f" ({item['task']})" if names.count(item["skill"]) > 1 else "")
+        if item["kind"] == "conversation":
+            out.append("◉ talking with ", style=hexes("accent3"))
+            out.append(label, style=f"bold {hexes('accent3')}")
+            out.append(' · say "back to cv" to leave', style=hexes("dim"))
+        else:
+            colour = hexes("foreground" if item["kind"] == "needs you" else "accent")
+            out.append(f"◆ {label}", style=colour)
+            out.append(f" · {item['kind']}", style=colour if item["kind"] == "needs you" else hexes("dim"))
+    return out
+
+
 class TuiUi:
     """The interface the engine talks to. Everything goes into the transcript; errors also show as a toast."""
 
@@ -140,6 +171,9 @@ class TuiUi:
         self.app.log_line(text, role, bold)
 
     def agent(self, who, text):
+        if who.startswith("skill:"):  # a dialogue skill's reply, read out on the direct line
+            self._log(f"◉ {who[6:]}  {text}", "accent3")
+            return
         self._log(("" if who == "haiku" else "· ") + text, "accent2" if who == "haiku" else "dim")
 
     def you(self, text):
@@ -170,6 +204,8 @@ class VoiceApp(App):
     CSS = """
     Screen { layout: vertical; background: ansi_default; }
     #orb { height: 1fr; min-height: 5; }
+    #skill { height: 1; display: none; content-align: center middle; text-align: center; }
+    #skill.shown { display: block; }
     #status { height: 1; content-align: center middle; text-align: center; }
     #hints { height: 1; content-align: center middle; text-align: center; }
     #log { height: 2fr; display: none; border-top: solid $panel; padding: 0 2; scrollbar-size: 0 0; }
@@ -207,6 +243,7 @@ class VoiceApp(App):
 
     def compose(self) -> ComposeResult:
         yield Orb(self, id="orb")
+        yield Static(id="skill")
         yield Static(id="status")
         yield Static(id="hints")
         yield RichLog(id="log", wrap=True, markup=False, max_lines=2000)
@@ -343,6 +380,12 @@ class VoiceApp(App):
         elif state == "working":
             t = e.active_tasks[0]
             words, detail = "working", (t.digest[-1] if t.digest else t.title)
+        elif state == "speaking":
+            who = getattr(getattr(e, "tts", None), "speaking_as", "") or ""
+            if who.startswith("skill:"):
+                words = f"{who[6:]} speaking"
+            elif getattr(getattr(e, "app", None), "dialogue", None):
+                words = "cv speaking"  # in a dialogue, say whose voice it is
         if e.ready and e.muted:  # the orb animates as usual; only the status line shows it
             if state == "listening":
                 words, detail = "muted", ""
@@ -360,13 +403,19 @@ class VoiceApp(App):
         if now < self.toast_until and not quitting:
             status.append(self.toast_text, style=f"bold {self._hex('error')}")
         else:
-            status.append(words, style=self._hex("foreground" if state in ("talking", "waiting") else "dim"))
+            status.append(words, style=self._hex("foreground" if state in ("talking", "waiting", "speaking") else "dim"))
             if detail:
                 status.append(f" · {detail[:60]}", style=self._hex("dim"))
         use = self.usage_hint()
-        key = (status.plain, str(status.spans), hints, use and (use.plain, str(use.spans)), self.theme_.mtime)
+        app = getattr(e, "app", None)
+        badge = skill_badge(getattr(app, "skill_activity", lambda: [])() if e.ready else [], self._hex)
+        key = (status.plain, str(status.spans), hints, use and (use.plain, str(use.spans)),
+               badge and (badge.plain, str(badge.spans)), self.theme_.mtime)
         if key != getattr(self, "_status_key", None):  # repaint only when it changed
             self._status_key = key
+            skill = self.query_one("#skill", Static)
+            skill.set_class(badge is not None, "shown")
+            skill.update(badge or "")
             self.query_one("#status", Static).update(status)
             line = Text(justify="center", no_wrap=True, overflow="ellipsis")
             line.append(hints, style=f"{self._hex('dim')} dim")

@@ -93,7 +93,9 @@ the next skill and keep the context ("now review it"). Skills don't run in jobs.
 Conversational skills (Socratic, interviews, brainstorming) open a **direct line**: what you say goes straight to the
 skill and its replies are read out word for word, with no summary in between. Say "back to cv" (or "cv, …", "stop the
 conversation") to talk to the assistant again, and "go back to the conversation" to return. Approvals and questions
-still come through the assistant. The assistant decides which skills are conversations; `skills.dialogue` and
+still come through the assistant. In the orb window, a line under the orb names every skill in use (working, or
+waiting for you), a dashed ring circles the orb while you're in a conversation (turning while the skill works), and
+the status line says whose voice you're hearing, so you can follow along with the sound off. The assistant decides which skills are conversations; `skills.dialogue` and
 `skills.never_dialogue` in the config override it.
 
 **Push to talk:** set `input.mode: push_to_talk` in the config, then hold `v`. For a global hotkey, bind

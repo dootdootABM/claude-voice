@@ -36,7 +36,10 @@ class Ui:
         print(f"{C[color]}{tag}{C['off']} {text}", flush=True)
 
     def agent(self, who, text):
-        self.say("Haiku   ▸" if who == "haiku" else "Haiku   ·", text, who)
+        if who.startswith("skill:"):  # a dialogue skill's reply, read out on the direct line
+            self.say(f"{who[6:]} ▸", text, "haiku")
+            return
+        self.say("Haiku   ▸" if who == "haiku" else "Haiku   ·", text, who if who in C else "work")
 
     def you(self, text):
         self.say("You     ▸", text, "you")
