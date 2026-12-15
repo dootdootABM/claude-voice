@@ -29,6 +29,7 @@ import scratch
 from audio import SentenceSplitter
 from projects import find_projects, named_project
 import sessions
+import skills
 import usage
 from claude_proto import ClaudeProc, SdkMcpServer
 
@@ -86,6 +87,11 @@ ROUTE = {"type": "string", "enum": ["quick", "job"], "description": "quick (defa
           "checks every step. Takes longer, more accurate. ALWAYS a job: a request to read a file of instructions or a "
           "brief and carry it out; several separate changes or features; anything the user calls a job, a plan or "
           "a list of changes; anything touching more than one area of the code. Ask the user if it could go either way."}
+SKILL = {"type": "string", "description": "The exact name of a Claude Code skill to run for this (see Skills): the "
+         "user's own, listed in your context, or the project's, from find_project. Omit when no skill fits."}
+DIALOGUE = {"type": "boolean", "description": "With skill: true when the skill is a conversation (Socratic, a thinking "
+            "partner, an interview, brainstorming) or the user wants to talk it through. The user then talks straight "
+            "to it until they say \"back to cv\"."}
 BUDGET = {"type": "number", "description": "A job's usage cap (default 10; 20 = twice as much), only if the user "
           "asked for a bigger or smaller one. It's subscription usage, not money."}
 TASK_SCHEMA = {
@@ -107,6 +113,8 @@ TASK_SCHEMA = {
         "show_output": SHOW,
         "route": ROUTE,
         "budget_usd": BUDGET,
+        "skill": SKILL,
+        "dialogue": DIALOGUE,
         "user_quote": QUOTE,
     },
     "required": ["title", "prompt", "project_dir", "spoken_summary"],
@@ -164,6 +172,10 @@ CONTINUE_SCHEMA = {
                                       "first\", \"make a plan\", \"plan it out\")."},
         "go_ahead": GO_AHEAD,
         "show_output": SHOW,
+        "skill": {"type": "string", "description": "Load this skill for the follow-up (a next step such as "
+                  "proposal-review after proposal-check). Omit to carry on as it is."},
+        "dialogue": {"type": "boolean", "description": "True to go back into a dialogue with this task (the user "
+                     "talks straight to it again), or to start one with the skill given here."},
         "user_quote": QUOTE,
     },
     "required": ["task_id", "message", "same_topic", "size", "user_quote"],
@@ -658,9 +670,9 @@ RESTART_SCHEMA = {
 }
 
 
-def prompt_note(key):
+def prompt_note(key, **extra):
     """A prompt from the config, set off from the text it is appended to."""
-    return "\n\n" + config.prompt(key)
+    return "\n\n" + config.prompt(key, **extra)
 
 
 def voice():
@@ -679,6 +691,9 @@ def front_context():
     global_md = pathlib.Path.home() / ".claude/CLAUDE.md"
     if config.get()["user"]["load_global_claude_md"] and global_md.exists():
         parts.append("# The user's global instructions (~/.claude/CLAUDE.md)\n\n" + global_md.read_text(encoding="utf-8"))
+    if own := skills.scan():
+        parts.append("# The user's skills (set skill on propose_task; a project's own skills show up when you find or "
+                     "propose work in it)\n\n" + skills.describe(own))
     return "\n\n".join(parts)
 
 
@@ -826,7 +841,7 @@ class Task:
                 "output": self.output, "context": self.context, "nudged": self.nudged,
                 "kind": self.kind, "budget": self.budget, "plan": self.plan, "last_asked": self.last_asked,
                 "pending_plan": self.pending_plan, "plans": self.plans,
-                "spent_before": self.spent,
+                "spent_before": self.spent, "skill": self.skill, "dialogue": self.dialogue,
                 "digest": list(self.digest)[-4:], "saved_at": time.time() if self.state != "saved" else self.saved_at}
 
     @classmethod
@@ -845,6 +860,7 @@ class Task:
         pending = d.get("pending_plan")
         t.pending_plan = pending if isinstance(pending, dict) and pending.get("id") and pending.get("text") else None
         t.plans = d.get("plans", 0)
+        t.skill, t.dialogue = d.get("skill", ""), bool(d.get("dialogue", False))
         t.digest.extend(d.get("digest", []))
         return t
 
@@ -856,6 +872,8 @@ class Task:
         models = config.get()["models"]
         self.model = args.get("backend_model") or getattr(self, "model", models["job"] if self.kind == "job" else models["backend"])
         self.budget = float(args.get("budget_usd") or getattr(self, "budget", 10.0))
+        self.skill = args.get("skill") or getattr(self, "skill", "")  # a Claude Code skill it runs (see skills.py)
+        self.dialogue = bool(args.get("dialogue", getattr(self, "dialogue", False)))  # replies spoken word for word
 
     @property
     def asked_note(self):
@@ -891,6 +909,8 @@ class App:
         self.front = Front(self, front_model, front_effort)
         self.output_was_open = False  # the last show_output found the task's window already open
         self.limits = None  # the subscription's limits (usage.parse_limits), from whichever stream saw them last
+        self.plugin_skills = []  # [{"name", "description"}] from a task's initialize response (skills.scan's plugin)
+        self.dialogue = None  # id of the task on the direct line: the user's words go to it, its replies are read out
 
     def note_limits(self, ev):
         """A rate_limit_event from any claude process. → the limits when they changed, else None."""
@@ -994,6 +1014,51 @@ class App:
             self.on_exit()
 
         asyncio.create_task(go())
+
+    # ---- skills and the direct line -----------------------------------------------------------------------
+    def find_skill(self, name, project_dir):
+        """The skill `name` as Claude Code would find it in `project_dir`, or None."""
+        return skills.find(name, project_dir, self.plugin_skills)
+
+    def skill_names(self, project_dir):
+        return [e["name"] for e in skills.scan(project_dir, self.plugin_skills)]
+
+    @property
+    def dialogue_task(self):
+        """The task on the direct line, or None. A task that was closed, stopped or failed drops the line; one saved
+        after sitting idle keeps it (the next thing said resumes it)."""
+        t = self.tasks.get(self.dialogue) if self.dialogue else None
+        if t is None or not (t.open or t.state == "saved"):
+            if self.dialogue:
+                self.close_dialogue()
+            return None
+        return t
+
+    def open_dialogue(self, task):
+        if self.dialogue == task.id:
+            return
+        self.dialogue = task.id
+        self.ui.status(f"in conversation with {task.id}" + (f" · {task.skill}" if task.skill else "")
+                       + ": you're talking to it directly; say \"back to cv\" to leave")
+
+    DIALOGUE_NOTES = 8  # lines of a dialogue kept for Haiku's next turn (the latest exchanges)
+
+    def note_dialogue(self, task, line):
+        """Keep Haiku in the picture about the direct line without a turn of its own: the latest lines go in front of
+        what the user next says to it."""
+        tag = f"[dialogue with {task.id}"
+        self.front_notes.append(f"{tag}] {line}")
+        mine = [n for n in self.front_notes if n.startswith(tag)]
+        for old in mine[:-self.DIALOGUE_NOTES]:
+            self.front_notes.remove(old)
+
+    def close_dialogue(self, note=""):
+        if not self.dialogue:
+            return
+        tid, self.dialogue = self.dialogue, None
+        self.ui.status(f"conversation with {tid} ended; you're talking to cv again")
+        if note:
+            self.front_notes.append(note)
 
     def show_output(self, task=None):
         """Open a task's live output window (default: the task with the newest activity). One window per task: if it
@@ -1157,6 +1222,9 @@ class App:
             lines.append("[saved from an earlier session, resumable with continue_task: " + "; ".join(saved) + "]")
         if self.decisions:
             lines.append("[waiting on the user: " + ", ".join(f"{d.id} ({d.title})" for d in self.decisions) + "]")
+        if self.dialogue:
+            lines.append(f"[in a conversation with task {self.dialogue}: once nothing is waiting on the user, what they "
+                         "say goes straight to it until they say \"back to cv\"]")
         if self.mode == "auto":
             lines.append("[approval mode: auto. Work starts and runs without asking; only risky steps and job plans "
                          "come back. Only report results]")
@@ -1182,6 +1250,7 @@ class Front:
         self.last_user_text = ""
         self._home_nudged = -1  # user turn in which a task drafted in ~ was redirected to a named project
         self._sessions_nudged = -1  # user turn in which a new task was pointed at earlier conversations
+        self._skills_nudged = -1  # user turn in which a new task was pointed at its folder's skills
         self.events = collections.deque()  # app → Haiku announcements, sent when nobody is talking
         self.wake = asyncio.Event()
         tools = SdkMcpServer("voice", {
@@ -1302,6 +1371,14 @@ class Front:
             self.app.ui.agent("haiku", s)
             self.app.tts.say(s, voice(), "haiku")
 
+    def speak_direct(self, text):
+        """Read out a dialogue task's reply as it is (no Haiku turn). Same voice and same place on screen as Haiku's
+        own replies, so it sounds and reads like one assistant; the status line says a dialogue is on."""
+        splitter = SentenceSplitter()
+        for s in splitter.feed(text) + splitter.flush():
+            self.app.ui.agent("haiku", s)
+            self.app.tts.say(s, voice(), "haiku")
+
     def _on_event(self, ev):
         if ev.get("type") == "rate_limit_event":
             self.app.note_limits(ev)
@@ -1364,6 +1441,8 @@ class Front:
                 self.app.ui.status(f"project folder: suggesting {found} instead of ~")
                 return (f"Not created yet: the user named a project, and {found} is that project's folder. Call "
                         f"propose_task again with project_dir {found}. (If ~ really is right, call it again unchanged.)")
+        if err := self._check_skill(args, tid):
+            return err
         if args.get("route") == "job" and not tid:
             tid = self.app.next_task_id()
             task = self.app.tasks[tid] = self._new_task(tid, args)
@@ -1409,6 +1488,42 @@ class Front:
         asyncio.create_task(self.app.review_task(task))
         return (f"Draft {tid} is waiting for the user's decision {tid}-review. Nothing has run. Check they want you to "
                 "start, briefly and without repeating their request (for complex work, one sentence on your approach).")
+
+    def _check_skill(self, args, tid=None, task=None):
+        """Settle propose_task's (or continue_task's) skill in place: its exact name, and dialogue per the config's
+        skills lists. → a refusal for Haiku, or None. A new task in a folder with skills of its own, proposed without
+        one, is pointed at them once."""
+        project_dir = task.project_dir if task else args.get("project_dir", "~")
+        name = (args.get("skill") or "").strip()
+        if not name:
+            args.pop("skill", None)
+            if task or tid or self._skills_nudged == self.user_turns:
+                return None
+            own = skills.project_skills(project_dir)
+            if not own:
+                return None
+            self._skills_nudged = self.user_turns
+            self.app.ui.status(f"skills in {project_dir}: offering {', '.join(e['name'] for e in own)}")
+            return ("Not created yet. This folder has skills of its own:\n" + skills.describe(own) + "\nIf one fits "
+                    "the request, call propose_task again with skill set (and dialogue if it's a conversation). If none "
+                    "fits, call it again unchanged.")
+        entry = self.app.find_skill(name, project_dir)
+        if entry is None:
+            known = self.app.skill_names(project_dir)
+            return (f"Not {'sent' if task else 'created'}: there's no skill called {name!r} in {project_dir}. "
+                    + (f"Skills there: {', '.join(known)}. " if known else "There are no skills there. ")
+                    + "Use one of those names, or leave skill out.")
+        if args.get("route") == "job" or (task and task.kind == "job"):
+            return ("Not created: a skill runs in a quick task, never a job (its steps happen in one conversation). "
+                    "Call it again without route job." if not task else
+                    "Not sent: a job can't run a skill. Start a quick task for it with propose_task (same project_dir).")
+        args["skill"] = entry["name"]
+        lists = config.get()["skills"]
+        if entry["name"] in lists["dialogue"]:
+            args["dialogue"] = True
+        elif entry["name"] in lists["never_dialogue"]:
+            args["dialogue"] = False
+        return None
 
     def _new_task(self, tid, args):
         task = Task(tid, args)
@@ -1473,6 +1588,19 @@ class Front:
             await task.backend.start(task.backend.opening(f"(follow-up) {said}"))
             self.app.ui.status(f"{task.id}: fresh orchestrator from the saved state: \"{said}\"")
             return "Carrying on with that job now." + " " + config.prompt("short_ack")
+        if args.get("skill"):  # the next skill on the same work ("now review it")
+            if err := self._check_skill(args, task=task):
+                return err
+            task.skill = args["skill"]
+            args = {**args, "message": args["message"] + prompt_note("skill_note", skill=task.skill)}
+        elif args.get("dialogue") and task.skill and (err := self._check_skill({"skill": task.skill}, task=task)):
+            return err
+        if args.get("dialogue") and task.kind != "job":
+            if not task.dialogue and task.state != "saved":
+                # Its system prompt was set at start without the dialogue rules (a resumed one gets them there).
+                args = {**args, "message": args["message"] + prompt_note("dialogue_narration")}
+            task.dialogue = True
+            self.app.open_dialogue(task)
         go = bool(args.get("go_ahead")) and not args.get("plan_first")
         if go:
             task.go_ahead = set(words(self.last_user_text))
@@ -1491,11 +1619,20 @@ class Front:
                 task.review_next_plan = True
             return (f"The waiting {', '.join(d.id for d in waiting)} was declined, and the instruction went to the "
                     "work with it, so it's acting on it now. Tell the user that in a few words.")
+        how = await self._send_to_task(task, args["message"], said, plan_first=bool(args.get("plan_first")), go=go)
+        if how == "resumed":
+            return "Resumed that work where it left off, with everything it knew. Say so in a few words."
+        if how == "planning":
+            return "Planning that now; you'll present the plan for approval before anything changes."
+        return ("Continuing that work now." if how == "continuing" else "Added to the work in progress.") + " " + config.prompt("short_ack")
+
+    async def _send_to_task(self, task, text, said, plan_first=False, go=False):
+        """Hand the user's words to an open or saved task. → "resumed" | "planning" | "continuing" | "added"."""
+        message = f"The user says (by voice): {text}"
         if task.state == "saved":  # from an earlier launch: resume its Claude Code session with full context
-            message = f"The user says (by voice): {args['message']}"
             # Saved while still planning (its plan never got an answer): go back to planning, so the plan is
             # presented again rather than the work starting unapproved.
-            plan = bool(args.get("plan_first")) or (task.was == "planning" and not go)
+            plan = plan_first or (task.was == "planning" and not go)
             if plan:
                 task.review_next_plan = True
                 message += "\n\nPlan this first, then present a plan for approval before changing anything."
@@ -1503,11 +1640,10 @@ class Front:
             task.state = "planning" if plan else "building"
             await task.backend.start(message)
             self.app.ui.status(f"{task.id}: resumed: \"{said}\"")
-            return "Resumed that work where it left off, with everything it knew. Say so in a few words."
+            return "resumed"
         task.digest.append(f"user said: {said[:80]}")
         was_idle = task.state == "idle"
-        message = f"The user says (by voice): {args['message']}"
-        if args.get("plan_first"):
+        if plan_first:
             task.review_next_plan = True
             # Back into plan mode in the same session: it plans with everything it already knows, and the new plan
             # comes back as a decision like the first one did.
@@ -1519,11 +1655,18 @@ class Front:
         # Arrives between steps if it's mid-work; starts a new round if it was idle. Edits/commands still ask.
         log_round(task, message, queued=not was_idle)
         await task.backend.proc.send(message)
-        how = "planning" if args.get("plan_first") else "continuing" if was_idle else "added to the running work"
-        self.app.ui.status(f"{task.id}: {how}: \"{said}\"")
-        if args.get("plan_first"):
-            return "Planning that now; you'll present the plan for approval before anything changes."
-        return ("Continuing that work now." if was_idle else "Added to the work in progress.") + " " + config.prompt("short_ack")
+        how = "planning" if plan_first else "continuing" if was_idle else "added"
+        self.app.ui.status(f"{task.id}: {'added to the running work' if how == 'added' else how}: \"{said}\"")
+        return how
+
+    async def relay(self, task, text):
+        """The direct line: the user's words go to the dialogue task as they are, without a Haiku turn. Haiku hears
+        about it on its next turn, from the notes."""
+        self.user_turns += 1
+        self.last_user_text = text
+        task.last_asked = text
+        self.app.note_dialogue(task, f"the user: {text[:200]}")
+        await self._send_to_task(task, text, text)
 
     async def _end_session(self, args):
         if err := self._check_quote(args.get("user_quote")):
@@ -1573,8 +1716,11 @@ class Front:
         if not hits:
             return ("No folder by that name under ~ (checked ~/src, ~ and ~/.config). If it's new, create it in ~/src. "
                     "Otherwise ask for another name, or make it a task in ~ to search more widely.")
-        return "Best matches first (folder, project files, last modified):\n" + "\n".join(
-            f"- {h['path']}  [{', '.join(h['markers']) or 'no project files'}]  {h['modified']}" for h in hits)
+        def line(h):
+            own = skills.project_skills(h["path"])
+            return (f"- {h['path']}  [{', '.join(h['markers']) or 'no project files'}]  {h['modified']}"
+                    + (f"  skills: {', '.join(e['name'] for e in own)}" if own else ""))
+        return "Best matches first (folder, project files, last modified):\n" + "\n".join(map(line, hits))
 
     async def _earlier(self, project_dir, query, limit=6):
         """Earlier conversations in a folder, minus the ones open as tasks right now (those take continue_task)."""
@@ -1740,7 +1886,7 @@ class Backend:
 
     @property
     def system_prompt(self):  # appended to Claude Code's own (orchestrator.JobBackend has its own)
-        return config.prompt("narration")
+        return config.prompt("dialogue_narration" if self.task.dialogue else "narration")
 
     def __init__(self, app, task, resume=False, plan=False):
         self.app, self.task = app, task
@@ -1766,7 +1912,9 @@ class Backend:
 
     # ---- hooks (orchestrator.JobBackend overrides them) --------------------------------------------------
     def _mode(self, plan, resume):
-        return "plan" if plan or not (self.app.mode != "ask" or self.task.go_ahead or resume) else "default"
+        # A skill brings its own steps, so it skips the planning round (each edit and command still asks).
+        t = self.task
+        return "plan" if plan or not (self.app.mode != "ask" or t.go_ahead or t.skill or resume) else "default"
 
     def _extra_args(self):
         return []
@@ -1969,11 +2117,26 @@ class Backend:
             self.app.front.notify(f"[Task {t.id} couldn't start: the folder {t.project_dir} doesn't exist.] "
                                   f"Tell the user in one sentence.")
             return
-        await self.proc.start()
-        await self.send_user(message or t.prompt)
+        init = await self.proc.start()
+        self._learn_skills(init)
+        first = t.prompt + (prompt_note("skill_note", skill=t.skill) if t.skill else "")
+        await self.send_user(message or first)
         asyncio.create_task(self._results())
         if not message:
             self.app.ui.status(f"{t.id}: planning with Claude Code ({t.model}) in {t.project_dir}")
+
+    def _learn_skills(self, init):
+        """Plugin skills have no folder to scan: keep the ones Claude Code lists at start (its non-built-in commands,
+        minus this folder's and the user's own skills, which skills.scan reads from disk)."""
+        if not isinstance(init, dict) or not isinstance(init.get("commands"), list):
+            return
+        on_disk = {e["name"] for e in skills.scan(self.task.project_dir)}
+        known = {e["name"] for e in self.app.plugin_skills}
+        for c in init["commands"]:
+            name = c.get("name") if isinstance(c, dict) else None
+            if name and not c.get("builtin") and name not in on_disk and name not in known:
+                self.app.plugin_skills.append({"name": name, "description": c.get("description") or ""})
+                known.add(name)
 
     def _end_round_early(self):
         """The round in progress won't get a result (stopped, closed, saved): say so, so no viewer spins forever."""
@@ -2222,6 +2385,8 @@ class Backend:
                                       "the user in one sentence that you've started fresh and what you can carry on with.")
                 t.fresh_from = ""
                 continue
+            if t.dialogue and ok and t.kind != "job" and self._speak_dialogue(text):
+                continue
             shown = (t.show_next or t.kind == "job") and not self.app.show_output(t)
             t.show_next = False
             long = ""
@@ -2246,6 +2411,27 @@ class Backend:
         if t.backend is self and t.state not in ("stopped", "closed", "saved") and not self.app.restart_requested:
             t.state = "failed"
             self.app.front.notify(f"[Task {t.id}'s session ended unexpectedly.] Tell the user in one sentence.")
+
+    def _speak_dialogue(self, text):
+        """A dialogue round's reply, read out word for word instead of going through Haiku; the direct line opens (or
+        stays open) so the user's answer comes straight back. → False if there was nothing to say (Haiku reports)."""
+        t = self.task
+        line, ended = skills.spoken(text)
+        if not line:
+            return False
+        if not ended:
+            self.app.open_dialogue(t)
+        self.app.front.speak_direct(line)
+        self.app.note_dialogue(t, f"it said: {line[:300]}")
+        if ended:
+            t.dialogue = False
+            self.app.save_tasks()
+            if self.app.dialogue == t.id:
+                self.app.close_dialogue()
+            self.app.front.notify(f"[The conversation in task {t.id} is over, and its last words were read to the user: "
+                                  f"{line[:300]}] Don't repeat them. Say only a very short line, like \"Anything "
+                                  "else?\", in your own words.")
+        return True
 
     async def _after_round(self, text, ok):
         """orchestrator.JobBackend: a hand-back or a budget warning. True = handled, skip the usual report."""

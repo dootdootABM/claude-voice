@@ -40,6 +40,7 @@ DEFAULTS = {
     "voice": {"name": "af_bella", "blend": {}, "speed": 1.05, "lang": "en-us", "pronounce": {}},
     "stt": {"device": "auto", "model": None, "fast_model": True},
     "input": {"mode": "always_listening", "ptt_key": "v", "global_ptt_key": None},
+    "skills": {"dialogue": [], "never_dialogue": []},
     "prompts": dict(PROMPTS),
 }
 
@@ -80,13 +81,20 @@ COMMENTS = {
     "input.mode": "always_listening | push_to_talk.",
     "input.ptt_key": "Key to hold in the cv window to talk, in push_to_talk mode.",
     "input.global_ptt_key": 'Optional system-wide push-to-talk key such as "ctrl+alt+v"; null = off.',
+    "skills": "Claude Code skills started by voice. A dialogue skill gets a direct line: what you say goes straight to it "
+              "and its replies are read out word for word, until you say \"back to cv\". The assistant decides which "
+              "skills are dialogues; these lists override it.",
+    "skills.dialogue": "Skills that always run as a dialogue, e.g. [proposal-ideate].",
+    "skills.never_dialogue": "Skills that never do.",
     "prompts": "Each key you set REPLACES the built-in text completely (it is not merged). Leave a key out, or set it "
                "to null, to keep the built-in text. Placeholders in {braces} are filled in: {name} {system} "
                "{project_dirs} {new_project_dir} {notes_dir} {notes_line} {preferences} {app_dir}; "
-               "handover_start also needs {project} and {note}, handover_job needs {note}.",
+               "handover_start also needs {project} and {note}, handover_job needs {note}, skill_note needs {skill}.",
     "prompts.front_agent": "The voice assistant's rules: how it talks, when it asks, which tools it uses.",
     "prompts.front_context": "Who you are and where things are (uses the user section).",
     "prompts.narration": "What every task is told about speaking progress lines.",
+    "prompts.dialogue_narration": "What a dialogue skill's task is told: its replies are read out word for word.",
+    "prompts.skill_note": "Added to a task that runs a skill. Needs {skill}.",
     "prompts.go_note": "Added to a task you gave a clear instruction for: start without asking.",
     "prompts.show_note": "Added to a task whose answer you want to read on screen.",
     "prompts.short_ack": "Added to the reply the assistant gets after handing over work.",
@@ -98,10 +106,10 @@ COMMENTS = {
 }
 
 # Placeholders a prompt must contain (the code fills them in when it uses the prompt).
-REQUIRED = {"handover_start": ("project", "note"), "handover_job": ("note",)}
+REQUIRED = {"handover_start": ("project", "note"), "handover_job": ("note",), "skill_note": ("skill",)}
 BASE_PLACEHOLDERS = ("name", "system", "project_dirs", "new_project_dir", "notes_dir", "notes_line", "preferences",
                      "app_dir")
-KNOWN_PLACEHOLDERS = BASE_PLACEHOLDERS + ("project", "note")
+KNOWN_PLACEHOLDERS = BASE_PLACEHOLDERS + ("project", "note", "skill")
 CHOICES = {"behaviour.verbosity": ("quiet", "normal", "chatty"), "stt.device": ("auto", "cuda", "cpu"),
            "input.mode": ("always_listening", "push_to_talk"),
            "models.front_effort": ("", "low", "medium", "high", "xhigh", "max")}
@@ -248,6 +256,8 @@ def _check(data, user, lines, voices, errors, warnings, label):
     for p in ("user.load_global_claude_md", "behaviour.auto_show_output", "behaviour.half_duplex",
               "stt.fast_model"):
         typed(p, is_bool, "true or false", g(p))
+    for p in ("skills.dialogue", "skills.never_dialogue"):
+        typed(p, lambda v: isinstance(v, list) and all(isinstance(i, str) for i in v), "a list of skill names", g(p))
     dirs = g("user.project_dirs")
     if isinstance(dirs, str):
         data["user"]["project_dirs"] = dirs = [dirs]

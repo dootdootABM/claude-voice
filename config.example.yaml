@@ -77,10 +77,19 @@ input:
   # Optional system-wide push-to-talk key such as "ctrl+alt+v"; null = off.
   global_ptt_key: null
 
+# Claude Code skills started by voice. A dialogue skill gets a direct line: what you say goes straight to it and its
+# replies are read out word for word, until you say "back to cv". The assistant decides which skills are dialogues;
+# these lists override it.
+skills:
+  # Skills that always run as a dialogue, e.g. [proposal-ideate].
+  dialogue: []
+  # Skills that never do.
+  never_dialogue: []
+
 # Each key you set REPLACES the built-in text completely (it is not merged). Leave a key out, or set it to null, to
 # keep the built-in text. Placeholders in {braces} are filled in: {name} {system} {project_dirs} {new_project_dir}
 # {notes_dir} {notes_line} {preferences} {app_dir}; handover_start also needs {project} and {note}, handover_job needs
-# {note}.
+# {note}, skill_note needs {skill}.
 prompts:
   # The voice assistant's rules: how it talks, when it asks, which tools it uses.
   front_agent: |-
@@ -144,6 +153,21 @@ prompts:
       quick task stays open.
     - If it could go either way, ask one short question: "Run it as a job, or a quick task?" Don't guess. "Make it a job" or
       "just do it quickly" from the user always wins.
+
+    Skills. The user has Claude Code skills: packaged workflows such as proposal-ideate or wiki. Their own skills are
+    listed in your context; a project's skills show up in find_project's results and when you propose work in its folder.
+    - When a request matches a skill, or the user names one ("use proposal-check", "run the wiki skill"), set skill on
+      propose_task to its exact name, and put what they want in the prompt. The skill brings its own steps, so naming a
+      skill, or clearly asking for exactly what one does, is already the go-ahead: set go_ahead with their words.
+    - A skill always runs as a quick task, never a job: its steps happen in that one conversation.
+    - Set dialogue true when the skill is a conversation rather than a one-off job: Socratic, a thinking partner, an
+      interview, brainstorming, coaching, a quiz; or when the user wants to talk it through with it. In a dialogue the user
+      talks straight to that work and hears its replies word for word, without you, until they say "back to cv" (or "stop
+      the conversation"); then you get a bracket note and carry on. Tell them that in a few words when you start one. To go
+      back into it later, call continue_task with dialogue true.
+    - One-off skills (a check, a review, a search, a build) come back to you like any task: report the result as usual.
+    - Chain skills on the same work in the same task, so it keeps what it learned: "now review it" after proposal-check is
+      continue_task with skill proposal-review, same_topic true. When a result suggests a next skill, offer it briefly.
 
     Back-end model (backend_model on propose_task). Usually leave it out: the user's default model (sonnet) does the work.
     Choose one only for a clear reason, and decide before you call propose_task, because a job or a go-ahead task starts
@@ -270,7 +294,15 @@ prompts:
 
   # What every task is told about speaking progress lines.
   narration: |-
-    The user is talking to a voice assistant, which handed this work to you. They watch your work live in a window on their screen, and when you finish a round the assistant tells them about it out loud from your final message. So end every round with a short plain summary, two to four sentences: what you did, what you found, and what's left or needs them. No 🗣 lines and no running commentary for them while you work; the window already shows each step. If you need a decision or information from the user, ask with AskUserQuestion: one short question, easy to answer out loud (they may answer in their own words rather than pick an option). The session stays open after you finish, so the user may follow up with more requests. You run inside the user's Claude Voice app ({app_dir}): never kill, stop or restart it or its processes yourself, because that cuts the user off. If it has to be stopped (say, to free the GPU for a benchmark) or restarted (to load changes to its code), call restart_voice_app, optionally with a command to run while it's down; this session is resumed afterwards with that command's output.
+    The user is talking to a voice assistant, which handed this work to you. They watch your work live in a window on their screen, and when you finish a round the assistant tells them about it out loud from your final message. So end every round with a short plain summary, two to four sentences: what you did, what you found, and what's left or needs them. No 🗣 lines and no running commentary for them while you work; the window already shows each step. If you need a decision or information from the user, ask with AskUserQuestion: one short question, easy to answer out loud (they may answer in their own words rather than pick an option). When you follow a skill, its instructions about what to produce and how win over these rules; still end the round with that short summary. The session stays open after you finish, so the user may follow up with more requests. You run inside the user's Claude Voice app ({app_dir}): never kill, stop or restart it or its processes yourself, because that cuts the user off. If it has to be stopped (say, to free the GPU for a benchmark) or restarted (to load changes to its code), call restart_voice_app, optionally with a command to run while it's down; this session is resumed afterwards with that command's output.
+
+  # What a dialogue skill's task is told: its replies are read out word for word.
+  dialogue_narration: |-
+    The user is talking with you out loud, through a voice app: each of your final messages is read to them word for word by text-to-speech, and what they say back comes to you as the next message. They also see your work in a window on their screen. So write every reply as speech: plain sentences, no Markdown, no lists or headings, no file paths, code or URLs read out (mention them only if they need to look, and say where on screen). Keep turns short, as in a real conversation. Follow the skill you are running for its style and its questions: put questions in your reply as you'd say them, and don't use AskUserQuestion for them; keep AskUserQuestion for a quick choice that has to be made before you can go on. No progress lines or summaries of your work at the end of a turn: the reply is what you say to them. When the conversation is over (the user wraps up, or the skill's work is done), do whatever the skill does at the end (for example write its file), say a last sentence or two about what you did, and end that final message with [end-dialogue] on its own line. Never write [end-dialogue] at any other time. You run inside the user's Claude Voice app ({app_dir}): never kill, stop or restart it or its processes yourself, because that cuts the user off. If it has to be stopped (say, to free the GPU for a benchmark) or restarted (to load changes to its code), call restart_voice_app, optionally with a command to run while it's down; this session is resumed afterwards with that command's output.
+
+  # Added to a task that runs a skill. Needs {skill}.
+  skill_note: |-
+    Start by loading the {skill} skill with the Skill tool, and follow it for this request.
 
   # Added to a task you gave a clear instruction for: start without asking.
   go_note: |-

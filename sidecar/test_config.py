@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import types
 
 import pytest
 
@@ -297,7 +298,10 @@ def test_other_prompts_are_taken_from_config(cfg_file):
         """)
     config.set_current(None)
     assert agents.prompt_note("go_note") == "\n\nGO" and agents.prompt_note("show_note") == "\n\nSHOW"
-    assert agents.Backend.system_prompt.fget(None).startswith("Narrate in ") and "{app_dir}" not in agents.Backend.system_prompt.fget(None)
+    plain = types.SimpleNamespace(task=types.SimpleNamespace(dialogue=False))
+    assert agents.Backend.system_prompt.fget(plain).startswith("Narrate in ") and "{app_dir}" not in agents.Backend.system_prompt.fget(plain)
+    talk = types.SimpleNamespace(task=types.SimpleNamespace(dialogue=True))
+    assert agents.Backend.system_prompt.fget(talk) == config.prompt("dialogue_narration")
     import orchestrator
     assert orchestrator.JobBackend.system_prompt.fget(None) == config.PROMPTS["orchestrator"]
     assert config.prompt("handover_start", project="P", note="N") == "H P N"

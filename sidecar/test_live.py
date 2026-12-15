@@ -438,7 +438,7 @@ def test_round_report_is_haikus_summary(state, verbosity):
     b.hand_on = False
     b.task.__dict__.update(state="building", go_ahead=set(), handover=None, fresh_from="", show_next=False,
                            kind="job", nudged=99, fresh_after=None, handed_back="", budget_warned=False,
-                           last_result="", output="", title="Fix the clip")
+                           last_result="", output="", title="Fix the clip", dialogue=False)
     b.app.__dict__.update(verbosity=verbosity, front=types.SimpleNamespace(notify=notes.append),
                           show_output=lambda t: "no window here")
     b.app.ui.result = lambda *a: None

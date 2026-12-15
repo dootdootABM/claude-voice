@@ -17,6 +17,7 @@ import config
 import ptt
 from agents import BACKEND_MODELS, RESTART_FILE, App, Backend, Task, voice
 import platform_util
+import skills
 from audio import Listener, Mic, Player, Stt, Tts, Vad, pick_device
 
 
@@ -257,7 +258,17 @@ class Engine:
     # ---- input -----------------------------------------------------------------------------------------
     async def user_said(self, text):
         self.ui.you(text)
-        await self.app.front.say(text)
+        app = self.app
+        task = app.dialogue_task
+        if task and not app.decisions:
+            if not skills.leaves_dialogue(text):
+                await app.front.relay(task, text)  # the direct line: straight to the skill, no Haiku turn
+                return
+            task.dialogue = False
+            app.save_tasks()
+            app.close_dialogue(f"[The user left the conversation with task {task.id} ({task.skill or task.title}); "
+                               "it stays open. To go back into it, call continue_task with dialogue true.]")
+        await app.front.say(text)
 
     async def typed(self, line):
         """A typed line: a decision key if one applies, otherwise a message to Haiku."""

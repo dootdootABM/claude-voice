@@ -85,6 +85,17 @@ lives there), and Python cache folders such as `__pycache__`. That covers `rm`, 
 Python deletes, through the command's own variables (`D=$(mktemp -d); …; rm -rf "$D"`) and `cd`s. A delete that looks
 like scratch but can't be proven (a path made in a shell function, say) goes to the step checker in auto mode.
 
+**Skills:** cv knows your Claude Code skills: your own (`~/.claude/skills`), a project's (`<project>/.claude/skills`)
+and plugin skills. Name one ("in thesis, run proposal-check") or ask for what it does, and it starts straight away as
+a quick task, without a planning round. Edits and commands still ask as usual. Follow-ups on the same work can load
+the next skill and keep the context ("now review it"). Skills don't run in jobs.
+
+Conversational skills (Socratic, interviews, brainstorming) open a **direct line**: what you say goes straight to the
+skill and its replies are read out word for word, with no summary in between. Say "back to cv" (or "cv, …", "stop the
+conversation") to talk to the assistant again, and "go back to the conversation" to return. Approvals and questions
+still come through the assistant. The assistant decides which skills are conversations; `skills.dialogue` and
+`skills.never_dialogue` in the config override it.
+
 **Push to talk:** set `input.mode: push_to_talk` in the config, then hold `v`. For a global hotkey, bind
 `cv ptt down` / `cv ptt up` (or `cv ptt toggle`) in your hotkey tool.
 
