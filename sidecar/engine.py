@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -79,6 +80,26 @@ def edit_in_editor(text):
         new = f.read()
     os.unlink(path)
     return new
+
+
+_CV = r"(?:(?:hey|ok|okay)\W+)?(?:cv|claude voice)?\W*"
+_SPEECH = r"(?:sound|voice|audio|speech)"
+_SOUND_OFF = re.compile(rf"^\W*{_CV}(?:{_SPEECH}\s+off|turn\s+(?:the\s+|your\s+)?{_SPEECH}\s+off|"
+                        rf"mute\s+(?:your\s+|the\s+)?(?:{_SPEECH}|yourself)|silent\s+mode|be\s+quiet|go\s+quiet|"
+                        r"stop\s+(?:talking|speaking)\s+out\s+loud)\W*(?:please|for\s+now|for\s+a\s+bit)?\W*$", re.I)
+_SOUND_ON = re.compile(rf"^\W*{_CV}(?:{_SPEECH}\s+(?:back\s+)?on|turn\s+(?:the\s+|your\s+)?{_SPEECH}\s+(?:back\s+)?on|"
+                       rf"unmute\s+(?:your\s+|the\s+)?(?:{_SPEECH}|yourself)|(?:talk|speak)\s+(?:to\s+me\s+)?(?:out\s+loud\s+)?again)"
+                       r"\W*(?:please)?\W*$", re.I)
+
+
+def sound_command(text):
+    """"sound off" / "mute your voice" → False, "sound on" / "talk again" → True, anything else → None. Only a short
+    request on its own counts, so it works mid-dialogue without a model and without leaving the dialogue."""
+    if _SOUND_OFF.match(text or ""):
+        return False
+    if _SOUND_ON.match(text or ""):
+        return True
+    return None
 
 
 class StartupError(RuntimeError):
@@ -259,6 +280,12 @@ class Engine:
     async def user_said(self, text):
         self.ui.you(text)
         app = self.app
+        if (on := sound_command(text)) is not None:  # handled here: no model turn, and a dialogue stays on
+            if app.set_sound(on):
+                app.front_notes.append(f"[the user turned your sound {'on' if on else 'off'}]")
+                if on:
+                    app.tts.say("Sound's back on.", voice(), "haiku")
+            return
         task = app.dialogue_task
         if task and not app.decisions:
             if not skills.leaves_dialogue(text):
@@ -356,6 +383,14 @@ class Engine:
     @property
     def muted(self):
         return bool(self.listener and self.listener.muted)
+
+    def set_sound(self, on):
+        if self.app:
+            self.app.set_sound(on, by="keyboard")
+
+    @property
+    def sound_off(self):
+        return bool(self.app and self.app.sound_off)
 
     def stop_talking(self):
         if self.tts:

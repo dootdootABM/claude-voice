@@ -204,6 +204,16 @@ MODE_SCHEMA = {
     "required": ["mode", "user_quote"],
 }
 
+SOUND_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "on": {"type": "boolean", "description": "false: stop speaking out loud (replies show on screen only); true: "
+                                               "speak again."},
+        "user_quote": QUOTE,
+    },
+    "required": ["on", "user_quote"],
+}
+
 # These need a yes even in auto mode (some go to the step checker there, see CHECKABLE_RISKS): hard to undo, outside the project, or outward-facing.
 RISKY_COMMANDS = [
     (r"\bsudo\b|\bdoas\b", "it needs root"),
@@ -711,7 +721,7 @@ def front_args(model, effort=""):
                               "mcp__voice__answer_question,mcp__voice__set_approval_mode,mcp__voice__close_task,"
                               "mcp__voice__find_project,mcp__voice__show_output,mcp__voice__find_sessions,"
                               "mcp__voice__resume_session,mcp__voice__fresh_start,mcp__voice__start_over,"
-                              "mcp__voice__end_session",
+                              "mcp__voice__end_session,mcp__voice__set_sound",
             "--strict-mcp-config", "--disable-slash-commands", "--setting-sources", "",
             "--include-partial-messages", "--no-session-persistence"]
 
@@ -1035,6 +1045,22 @@ class App:
             return None
         return t
 
+    @property
+    def sound_off(self):
+        return bool(getattr(self.tts, "silenced", False))
+
+    def set_sound(self, on, by="voice"):
+        """Sound on or off. Off: cv keeps listening and working, but says nothing out loud; replies (Haiku's and a
+        dialogue skill's) still show on screen. Not the microphone mute. → True if it changed."""
+        if self.tts is None or self.sound_off != on:
+            return False
+        self.tts.silenced = not on
+        if not on:
+            self.tts.stop()  # whatever is being said stops now
+        cvlog.log.event("sound", f"{'on' if on else 'off'} by {by}")
+        self.ui.status("sound on" if on else "sound off: replies show on screen only (s, or say \"sound on\")")
+        return True
+
     def skill_activity(self):
         """What the orb's skill badge shows: [{"task", "skill", "kind"}], kind conversation (the direct line, in any
         state), needs you (a decision of its is waiting) or working. The dialogue first, then by task id; a one-off
@@ -1239,6 +1265,8 @@ class App:
             lines.append("[saved from an earlier session, resumable with continue_task: " + "; ".join(saved) + "]")
         if self.decisions:
             lines.append("[waiting on the user: " + ", ".join(f"{d.id} ({d.title})" for d in self.decisions) + "]")
+        if self.sound_off:
+            lines.append("[sound off: the user can't hear you, they read your replies on screen]")
         if self.dialogue:
             lines.append(f"[in a conversation with task {self.dialogue}: once nothing is waiting on the user, what they "
                          "say goes straight to it until they say \"back to cv\"]")
@@ -1297,6 +1325,8 @@ class Front:
                            CLOSE_SCHEMA, self._close),
             "set_approval_mode": ("Switch the approval mode, like Claude Code's: ask, edits (accept edits) or auto. It stays until changed.",
                                   MODE_SCHEMA, self._set_mode),
+            "set_sound": ("Turn your voice off (you keep listening and working; replies show on screen only) or back "
+                          "on.", SOUND_SCHEMA, self._set_sound),
             "show_output": ("Open a task's window on the user's screen: its full output when a round is finished, "
                             "or its work live while it runs. For when they want to read, see or watch it (\"show "
                             "me\", \"put that on screen\", \"let me read it\", \"open the live output\").",
@@ -1708,6 +1738,16 @@ class Front:
                 break
             await asyncio.sleep(0.1)
         self.app.on_exit()
+
+    async def _set_sound(self, args):
+        if err := self._check_quote(args.get("user_quote")):
+            return err
+        on = bool(args.get("on"))
+        if not self.app.set_sound(on, by="voice"):
+            return f"Sound is already {'on' if on else 'off'}."
+        if on:
+            return "Sound is back on. Say so in a few words."
+        return "Sound is off: they read your replies on screen now. Reply in a few words (it shows, isn't spoken)."
 
     async def _set_mode(self, args):
         if err := self._check_quote(args.get("user_quote")):

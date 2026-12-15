@@ -38,7 +38,7 @@ LOCK_FILE = platform_util.lock_path()
 
 
 # Keys cv uses itself; the push-to-talk key can't be one of them.
-RESERVED_KEYS = {"space", "t", "i", "p", "a", "r", "e", "m", "o", "q", "escape", "enter"}
+RESERVED_KEYS = {"space", "s", "t", "i", "p", "a", "r", "e", "m", "o", "q", "escape", "enter"}
 
 
 def load_prefs():
@@ -215,6 +215,7 @@ class VoiceApp(App):
     """
     BINDINGS = [
         Binding("space", "mute", "mute", show=False),
+        Binding("s", "sound", "sound", show=False),
         Binding("t", "transcript", "transcript", show=False),
         Binding("i", "type", "type", show=False),
         Binding("escape", "escape", "stop", show=False),
@@ -361,7 +362,7 @@ class VoiceApp(App):
             "talking": ("listening", "", ""),
             "speaking": ("", "", ""),
             "thinking": ("thinking…", "", ""),
-        }.get(state, ("listening", "", "space mute · p push to talk · t text · i type · o output · q quit"))
+        }.get(state, ("listening", "", "space mute · s sound off · p push to talk · t text · i type · o output · q quit"))
         if e.ready and e.input_mode == ptt.PTT:
             hints = hints.replace("p push to talk", "p always listening")
             k = self.ptt_key.upper() if len(self.ptt_key) == 1 else self.ptt_key
@@ -392,6 +393,11 @@ class VoiceApp(App):
             else:
                 detail = "muted" + (f" · {detail}" if detail else "")
             hints = "space unmute · " + (hints.split(" · ", 1)[1] if hints.startswith("space mute") else hints or "q quit")
+        sound_off = bool(e.ready and getattr(e, "sound_off", False))
+        self._follow_sound(sound_off)
+        if sound_off:  # cv is silent: say so, since nothing else will
+            detail = "sound off" + (f" · {detail}" if detail else "")
+            hints = hints.replace("s sound off", "s sound on")
         mode = getattr(getattr(e, "app", None), "mode", "ask")
         if e.ready and mode in ("edits", "auto"):
             hints = f"⏵⏵ {'accept edits' if mode == 'edits' else 'auto'} on (shift+tab)" + (
@@ -465,8 +471,28 @@ class VoiceApp(App):
         self.engine.set_muted(not self.engine.muted)
         cvlog.log.event("key", f"space → muted={self.engine.muted}")
 
+    def _follow_sound(self, off):
+        """With the sound off the replies are only on screen, so the transcript opens; it closes again when the sound
+        comes back, unless you opened it yourself."""
+        if off == getattr(self, "_sound_was_off", False):
+            return
+        self._sound_was_off = off
+        log = self.query_one("#log")
+        if off and not log.has_class("shown"):
+            log.add_class("shown")
+            self._opened_for_sound = True
+        elif not off and getattr(self, "_opened_for_sound", False):
+            log.remove_class("shown")
+            self._opened_for_sound = False
+
+    def action_sound(self):
+        self.engine.set_sound(self.engine.sound_off)  # off → on, on → off
+        cvlog.log.event("key", f"s → sound_off={self.engine.sound_off}")
+        self.update_status()
+
     def action_transcript(self):
         log = self.query_one("#log")
+        self._opened_for_sound = False  # yours now: the sound coming back won't close it
         log.toggle_class("shown")
         cvlog.log.event("key", f"t → transcript={log.has_class('shown')}")
         self.prefs["transcript"] = log.has_class("shown")

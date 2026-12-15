@@ -17,6 +17,7 @@ C = {"haiku": "\033[38;5;213m", "work": "\033[38;5;80m", "you": "\033[38;5;228m"
 HELP = """\
 Talk normally — it listens hands-free. Or type a message and press Enter.
   Enter on an empty line   stop it talking            /mute, /unmute   mic on/off
+  /sound [on|off]          its voice on/off (it keeps listening; replies only print)
   /quiet /normal /chatty   how much progress it narrates while working
   /mode                    switch always-listening / push to talk       /ptt   (push to talk) start / stop talking
   /tasks                   list tasks                 /kill <task>     stop or close a task
@@ -104,6 +105,10 @@ async def main(opts):
             elif cmd in ("mute", "unmute") and engine.listener:
                 engine.set_muted(cmd == "mute")
                 ui.status(f"mic {'muted' if engine.muted else 'on'}")
+            elif cmd == "sound":
+                want = {"on": True, "off": False}.get(arg.strip().lower(), engine.sound_off)
+                if not engine.app or not engine.app.set_sound(want, by="keyboard"):
+                    ui.status(f"sound is {'off' if engine.sound_off else 'on'}")
             elif cmd == "mode" and engine.listener:
                 engine.set_input_mode("always_listening" if engine.input_mode == "push_to_talk" else "push_to_talk")
                 ui.status(f"input: {engine.input_mode.replace('_', ' ')}")

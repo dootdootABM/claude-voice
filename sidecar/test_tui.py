@@ -45,6 +45,11 @@ class FakeEngine:
         await asyncio.sleep(0.3)
         self.ready, self.state = True, "listening"
 
+    sound_off = False
+
+    def set_sound(self, on):
+        self.sound_off = not on
+
     def set_muted(self, m):
         self.muted = m  # the state (and so the orb) stays the same; only the status line changes
 
@@ -158,6 +163,19 @@ async def main(shots):
         print("muted:", ascii(await shot("8-muted")))
         await pilot.press("space")
         assert not fake.muted
+
+        log = app.query_one("#log")
+        assert not log.has_class("shown")
+        app.toast_until = 0  # the approval mode's toast would cover the status line
+        await pilot.press("s")  # sound off: cv stays quiet, its replies show in the transcript
+        assert fake.sound_off
+        status = await shot("8b-sound-off")
+        print("sound off:", ascii(status))
+        assert status == "listening · sound off", status
+        assert log.has_class("shown") and "s sound on" in str(app.query_one("#hints").render())
+        await pilot.press("s")
+        await pilot.pause(0.25)
+        assert not fake.sound_off and not log.has_class("shown")  # it opened by itself, so it closes again
         fake.tasks["t1"] = task  # work running again, for the quit check below
 
         await pilot.press("t")  # transcript on

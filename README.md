@@ -68,8 +68,12 @@ cv --help           # all options
 cv --list-voices
 ```
 
-**Orb UI keys:** `space` mute · `t` transcript · `i` type · `Esc` stop talking · `o` output window · `q` quit ·
+**Orb UI keys:** `space` mute the mic · `s` sound off/on · `t` transcript · `i` type · `Esc` stop talking · `o` output window · `q` quit ·
 `a`/`r`/`e`/`m` approve, reject, edit or change the model of a pending decision.
+
+**Sound off** (`s`, `/sound` in `--plain`, or say "sound off" / "mute your voice"): cv keeps listening and working
+but says nothing out loud; replies show on screen and the transcript opens. Say "sound on" (or press `s`) to hear it
+again. Saying it works in the middle of a conversation with a skill, without leaving it.
 
 **Approval modes**, as in Claude Code. `Shift+Tab` cycles them (`/approval` in `--plain`), or just ask by voice.
 The mode you pick is kept across restarts.

@@ -390,6 +390,7 @@ class Tts:
         self.hold = asyncio.Event()  # set while the user is talking: don't start new sentences
         self.on_play = None  # one-shot callback(speaker) when the next clip is handed to the player (latency readout)
         self.speaker = ""  # whose clip went to the player last (see speaking_as)
+        self.silenced = False  # sound off: nothing is spoken (the text still shows on screen)
         self._worker = asyncio.create_task(self._run())
 
     def style(self, voice):
@@ -403,6 +404,8 @@ class Tts:
         return self._blends[voice]
 
     def say(self, text, voice, speaker=""):
+        if self.silenced:
+            return
         text = clean_for_speech(text, self.pronounce)
         if text:
             self.queue.put_nowait((self.generation, text, voice, speaker))
