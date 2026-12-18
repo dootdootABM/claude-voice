@@ -682,14 +682,15 @@ def front_context():
     return "\n\n".join(parts)
 
 
-def front_args(model):
+def front_args(model, effort=""):
     """The `claude` arguments for the voice front end. Its system prompt is the config's front_agent text, written to
-    a file (a long prompt on the command line can hit Windows' length limit)."""
+    a file (a long prompt on the command line can hit Windows' length limit). `effort` ("" = the model's default) comes
+    right after the model, so the log's front:start line shows both (front_stats.py reads them there)."""
     os.makedirs(STATE_DIR, exist_ok=True)
     prompt_file = os.path.join(STATE_DIR, "front-agent.md")
     with open(prompt_file, "w", encoding="utf-8") as f:
         f.write(config.prompt("front_agent") + "\n")
-    return ["--model", model, "--system-prompt-file", prompt_file,
+    return ["--model", model, *(["--effort", effort] if effort else []), "--system-prompt-file", prompt_file,
             "--append-system-prompt", front_context(), "--tools", "",
             "--allowedTools", "mcp__voice__propose_task,mcp__voice__decide,mcp__voice__continue_task,"
                               "mcp__voice__answer_question,mcp__voice__set_approval_mode,mcp__voice__close_task,"
@@ -876,7 +877,7 @@ class Task:
 class App:
     """Shared state: the UI, speech, tasks, pending decisions, and notes queued for Haiku's next turn."""
 
-    def __init__(self, ui, tts, front_model="haiku"):
+    def __init__(self, ui, tts, front_model="haiku", front_effort=""):
         self.ui, self.tts = ui, tts
         self.tasks = {}
         self.decisions = collections.deque()
@@ -887,7 +888,7 @@ class App:
         self.on_exit = lambda: None  # set by the UI: close the app
         self.exit_requested = False
         self.restart_requested = False  # exit with RESTART_EXIT so scripts/cv relaunches the app
-        self.front = Front(self, front_model)
+        self.front = Front(self, front_model, front_effort)
         self.output_was_open = False  # the last show_output found the task's window already open
         self.limits = None  # the subscription's limits (usage.parse_limits), from whichever stream saw them last
 
@@ -1168,7 +1169,7 @@ class App:
 class Front:
     """Haiku with a tiny system prompt and three tools. It presents the work as its own, but Claude Code does it."""
 
-    def __init__(self, app, model="haiku"):
+    def __init__(self, app, model="haiku", effort=""):
         self.app = app
         self.splitter = SentenceSplitter()
         # Busy/interrupt tracking uses times, not counts: Claude Code can fold messages sent while it's busy into
@@ -1221,7 +1222,7 @@ class Front:
                             EXIT_SCHEMA, self._end_session),
         })
         self.proc = ClaudeProc(
-            front_args(model),
+            front_args(model, effort),
             cwd=str(pathlib.Path.home()), sdk_servers=[tools], on_event=self._on_event, name="front",
             # No auto-memory and no automatic CLAUDE.md discovery: Haiku's context is exactly front_context().
             # Project knowledge loads in the Claude Code session for that project, when work happens there.

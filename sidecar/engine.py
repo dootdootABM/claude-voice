@@ -37,6 +37,9 @@ def make_parser():
     ap.add_argument("--stt-model", default=cfg["stt"]["model"],
                     help="Whisper model (default distil-large-v3 on cuda, small.en on cpu; small.en is faster, less accurate)")
     ap.add_argument("--front-model", default=cfg["models"]["front"], help="model for the voice agent (haiku, sonnet, ...)")
+    ap.add_argument("--front-effort", default=cfg["models"]["front_effort"],
+                    choices=["", "low", "medium", "high", "xhigh", "max"],
+                    help="how hard the voice agent thinks before answering (default: the model's own)")
     ap.add_argument("--fast-stt", action=argparse.BooleanOptionalAction, default=cfg["stt"]["fast_model"],
                     help="use small.en for short answers while an approval or question is waiting (--no-fast-stt: don't)")
     return ap
@@ -125,7 +128,7 @@ class Engine:
             pass
         # Model loading and the Haiku process start are independent, so they run together and startup takes as long as
         # the slowest one. Everything happens in threads (or the loop) so a UI can keep animating meanwhile.
-        self.app = app = App(self.ui, None, self.opts.front_model)  # app.tts is set once Kokoro is loaded below
+        self.app = app = App(self.ui, None, self.opts.front_model, self.opts.front_effort)  # app.tts is set once Kokoro is loaded below
         app.verbosity = self.opts.verbosity
         app.on_exit = self.exited.set
         saved = app.load_saved_tasks()

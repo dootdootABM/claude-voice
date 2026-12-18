@@ -35,7 +35,8 @@ DEFAULTS = {
         "load_global_claude_md": True,
     },
     "behaviour": {"verbosity": "normal", "auto_show_output": True, "half_duplex": False, "math_scale": 1.25},
-    "models": {"front": "haiku", "backend": "sonnet", "job": "sonnet", "scout": "haiku", "checker": "sonnet"},
+    "models": {"front": "sonnet", "front_effort": "low", "backend": "sonnet", "job": "sonnet", "scout": "haiku",
+               "checker": "sonnet"},
     "voice": {"name": "af_bella", "blend": {}, "speed": 1.05, "lang": "en-us", "pronounce": {}},
     "stt": {"device": "auto", "model": None, "fast_model": True},
     "input": {"mode": "always_listening", "ptt_key": "v", "global_ptt_key": None},
@@ -59,6 +60,8 @@ COMMENTS = {
                             "+ and - in a window zoom it for that window.",
     "models": "Which Claude models do what (an alias like haiku/sonnet/opus, or a full model id).",
     "models.front": "The voice assistant you talk to.",
+    "models.front_effort": "How hard it thinks before it answers: low | medium | high | xhigh | max (\"\" = the model's "
+                           "own default). Lower answers sooner; low keeps sonnet quick enough to talk to.",
     "models.backend": "Default model for quick tasks.",
     "models.job": "Default model for jobs (orchestrator, builders, reviewers).",
     "models.scout": "A job's scouts, which only read code to plan it: a cheaper model is enough (\"\" = models.job).",
@@ -100,7 +103,8 @@ BASE_PLACEHOLDERS = ("name", "system", "project_dirs", "new_project_dir", "notes
                      "app_dir")
 KNOWN_PLACEHOLDERS = BASE_PLACEHOLDERS + ("project", "note")
 CHOICES = {"behaviour.verbosity": ("quiet", "normal", "chatty"), "stt.device": ("auto", "cuda", "cpu"),
-           "input.mode": ("always_listening", "push_to_talk")}
+           "input.mode": ("always_listening", "push_to_talk"),
+           "models.front_effort": ("", "low", "medium", "high", "xhigh", "max")}
 LANG_OF = {"a": "en-us", "b": "en-gb", "e": "es", "f": "fr-fr", "h": "hi", "i": "it", "j": "ja", "p": "pt-br",
            "z": "cmn"}
 LANG_NAME = {"a": "American English", "b": "British English", "e": "Spanish", "f": "French", "h": "Hindi",

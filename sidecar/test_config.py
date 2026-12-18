@@ -114,7 +114,7 @@ def test_merge_order_defaults_file_flags(cfg_file):
     config.set_current(None)
     o = engine.make_parser().parse_args([])
     assert (o.verbosity, o.front_model, o.device, o.stt_model, o.fast_stt, o.half_duplex) == \
-        ("normal", "haiku", "auto", None, True, False)
+        ("normal", "sonnet", "auto", None, True, False)
 
 
 def test_task_model_defaults_come_from_models_section(cfg_file):
@@ -396,3 +396,45 @@ def test_startup_is_quiet_in_a_fresh_process(tmp_path):
                        env=env, capture_output=True, text=True, encoding="utf-8", timeout=60)
     assert r.returncode == 0, r.stderr
     assert "first run" in r.stderr and (tmp_path / "c" / "config.yaml").exists()
+
+
+# ---- front effort ---------------------------------------------------------------------------------------------
+def test_front_defaults_to_sonnet_at_low_effort(cfg_file):
+    write(cfg_file, "user:\n  load_global_claude_md: false\n")
+    config.set_current(None)
+    assert (config.get()["models"]["front"], config.get()["models"]["front_effort"]) == ("sonnet", "low")
+
+
+def test_no_front_effort_leaves_the_flag_out(cfg_file):
+    write(cfg_file, "user:\n  load_global_claude_md: false\nmodels:\n  front_effort: \"\"\n")
+    config.set_current(None)
+    assert "--effort" not in agents.front_args("haiku")
+
+
+def test_front_effort_goes_right_after_the_model(cfg_file):
+    write(cfg_file, "user:\n  load_global_claude_md: false\n")
+    config.set_current(None)
+    assert agents.front_args("sonnet", "low")[:4] == ["--model", "sonnet", "--effort", "low"]
+
+
+def test_front_effort_is_checked():
+    with pytest.raises(config.ConfigError, match="models.front_effort"):
+        parse("models:\n  front_effort: fast\n")
+    assert parse("models:\n  front_effort: low\n")["models"]["front_effort"] == "low"
+
+
+def test_front_effort_flag_and_config_reach_the_app(cfg_file):
+    write(cfg_file, "models:\n  front: sonnet\n  front_effort: low\n")
+    config.set_current(None)
+    o = engine.make_parser().parse_args([])
+    assert (o.front_model, o.front_effort) == ("sonnet", "low")
+    assert engine.make_parser().parse_args(["--front-effort", "high"]).front_effort == "high"
+
+
+def test_front_class_passes_the_effort_on(cfg_file, monkeypatch):
+    write(cfg_file, "user:\n  load_global_claude_md: false\n")
+    config.set_current(None)
+    seen = {}
+    monkeypatch.setattr(agents, "ClaudeProc", lambda args, **kw: seen.setdefault("args", args))
+    agents.Front(type("App", (), {})(), "sonnet", "medium")
+    assert seen["args"][:4] == ["--model", "sonnet", "--effort", "medium"]

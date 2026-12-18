@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# front-stats — how quickly and cheaply the voice front end answered, per session (see sidecar/front_stats.py).
+# `front-stats --last 3` for the newest three sessions; give session folders to pick them.
+set -euo pipefail
+SIDECAR="$(dirname "$(readlink -f "$0")")/../sidecar"
+exec "$(command -v python3 || command -v python)" "$SIDECAR/front_stats.py" "$@"

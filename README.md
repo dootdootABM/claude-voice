@@ -1,12 +1,12 @@
 # Claude Voice
 
-A hands-free voice front end for Claude Code. You talk; a fast Claude model answers out loud and turns bigger
+A hands-free voice front end for Claude Code. You talk; Claude (Sonnet, at low effort) answers out loud and turns bigger
 requests into Claude Code tasks that run in the background. Anything risky waits for your spoken (or typed) approval.
 
 ![Claude Voice: the orb UI taking a request and an approval, then the live output window of a job](docs/demo.gif)
 
 ```
- mic ──▶ VAD ──▶ Whisper ──▶ front agent (Haiku) ──▶ tasks / jobs (Claude Code)
+ mic ──▶ VAD ──▶ Whisper ──▶ front agent (Sonnet) ──▶ tasks / jobs (Claude Code)
  speakers ◀── Kokoro TTS ◀──────────┘
 ```
 

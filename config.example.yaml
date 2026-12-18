@@ -33,7 +33,10 @@ behaviour:
 # Which Claude models do what (an alias like haiku/sonnet/opus, or a full model id).
 models:
   # The voice assistant you talk to.
-  front: "haiku"
+  front: "sonnet"
+  # How hard it thinks before it answers: low | medium | high | xhigh | max ("" = the model's own default). Lower
+  # answers sooner; low keeps sonnet quick enough to talk to.
+  front_effort: "low"
   # Default model for quick tasks.
   backend: "sonnet"
   # Default model for jobs (orchestrator, builders, reviewers).
