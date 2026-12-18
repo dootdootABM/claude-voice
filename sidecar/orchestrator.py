@@ -40,7 +40,8 @@ import platform_util
 import sessions
 import usage
 from claude_proto import subscription_env
-from agents import SHELL_TOOLS, prompt_note, Backend, STATE_DIR, Task, decided_by, describe_tool, risk, checker_may_judge
+from agents import SHELL_TOOLS, SCRATCH_MAYBE, prompt_note, Backend, STATE_DIR, Task, decided_by, describe_tool, risk, \
+    checker_may_judge, scratch_rule
 
 # A job's usage cap, in Claude Code's list-price estimate. On a subscription nothing is charged: the cap only stops
 # one job from eating the plan's 5-hour and weekly limits. Never spoken as money.
@@ -538,6 +539,8 @@ class JobBackend(Backend):
             ask += (f"\n\nTHIS STEP IS RISKY: {why}. The user is in auto mode. Allow it only if the brief and plan "
                     "clearly call for it and it is the careful way to do it; when in doubt refuse, and the user is "
                     "asked instead.")
+            if why == SCRATCH_MAYBE:
+                ask += "\n\n" + scratch_rule()
         ok, reason = await run_checker(t, ask, f"job-{t.id}", f"{w.kind} {verb} {target}", context)
         t.digest.append(f"check {'ok' if ok else 'refused'}: {verb} {target}")
         return ok, reason

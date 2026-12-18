@@ -404,7 +404,8 @@ def deletes(cmd, project_dir=None, tempdir=None):
     if py == scratch.HARD:
         return "it deletes files from a script"
     sh = scratch.Shell(cmd, _is_scratch)
-    parts = re.split(r"(&&|\|\||[;|\n])", cmd)
+    # A lone & ends a command too (`cd /tmp & rm -rf ~/x` is two), but not the & of 2>&1, &> or |&.
+    parts = re.split(r"(&&|\|\||[;|\n]|(?<![>&|])&(?![>&]))", cmd)
     segs, seps = parts[0::2], parts[1::2]
     cds, cwd, sure, at = 0, None, False, 0
     toks = []
@@ -418,12 +419,19 @@ def deletes(cmd, project_dir=None, tempdir=None):
             cds += 1
         at += len(seg) + (len(seps[k]) if k < len(seps) else 0)
     track = scratch.cwd_trackable(cmd, cds)
+    roots = {os.path.normpath(d) for d in posix_scratch_dirs() if os.path.isdir(d)}
+    anchored = False  # the shell is in a temp folder itself (/tmp, $TMPDIR): a cd there doesn't fail
     for k, (tok, at) in enumerate(toks):
-        if k and seps[k - 1] != "&&":
+        if k and seps[k - 1] != "&&" and not (anchored and seps[k - 1] in (";", "\n")):
             sure = False  # the cd before may have failed, leaving the folder it started in
         if tok[:1] == ["cd"]:
             cwd = sh.cd_target(tok, at) if track and sh._plain_prefix(cmd[:at]) else None
             sure = cwd is not None
+            after = seps[k] if k < len(seps) else None
+            if after in ("&", "|"):  # in the background or a pipeline the cd happens in a subshell of its own
+                cwd, sure = None, False
+            anchored = (cwd in roots and len(tok) == 2 and after != "||"
+                        and (k == 0 or seps[k - 1] in (";", "\n")))  # ran for sure, and nothing undoes it
             continue
         for i, t in enumerate(tok):
             git = t == "rm" and i > 0 and tok[i - 1] == "git"
@@ -462,6 +470,19 @@ def deletes(cmd, project_dir=None, tempdir=None):
 # deletes() for a delete that looks like scratch space but can't be proven (a value made in a function or loop):
 # the step checker may judge it in auto mode (CHECKABLE_RISKS)
 SCRATCH_MAYBE = "it deletes what look like scratch files"
+
+
+def temp_dirs():
+    """The temp folders, as the checker is told them: /tmp and a dedicated $TMPDIR, or Windows' temp folder."""
+    return [tempfile.gettempdir()] if os.name == "nt" else posix_scratch_dirs()
+
+
+def scratch_rule():
+    """What the step checker hears with a SCRATCH_MAYBE step: in auto mode, temp-folder deletes never ask."""
+    return (f"THE USER'S RULE: in auto mode, deleting anything inside a temp folder ({', '.join(temp_dirs())}) is always "
+            "fine, whoever made it and with globs too; only the temp folder itself isn't. Allow this step if every "
+            "path it deletes lands inside one of them; refuse only when one could land elsewhere (a cd that may have "
+            "failed, a value that may be empty or point outside).")
 DELETE_WORDS = {"delete", "remove", "rm", "clean", "cleanup", "wipe"}
 IMPLIED_BY = {
     "it restarts the voice app": {"restart", "relaunch", "reload"},
@@ -2307,6 +2328,8 @@ class Backend:
                f"\n\nTHEIR LATEST REQUEST: {t.last_asked or '(none)'}\n\nTHIS STEP IS RISKY: {why}. Allow it only if "
                "the task clearly calls for it and it is the careful way to do it; when in doubt refuse, and the user "
                f"is asked instead.\n\nTHE STEP: {name} ({verb} {target})\n{step_text(inp)}")
+        if why == SCRATCH_MAYBE:
+            ask += "\n\n" + scratch_rule()
         ok, reason = await run_checker(t, ask, f"task-{t.id}", f"{verb} {target} ({why})")
         if not ok:
             t.digest.append(f"checker unsure ({why}): {verb} {target}")

@@ -16,6 +16,7 @@ unset D makes it `/x`; with D from mktemp, `$D/*` never is (a failed mktemp leav
 `$TMPDIR` and `$HOME` come from the environment when the command doesn't set them.
 """
 
+import fnmatch
 import os
 import re
 import shlex
@@ -60,11 +61,21 @@ def mktemp_path(args, env=None):
     base, template, i = None, None, 0
     while i < len(tok):
         a = tok[i]
-        if a in ("-p", "--tmpdir") and i + 1 < len(tok) and not tok[i + 1].startswith("-"):
+        short = re.fullmatch(r"-([dqut]*)p(.*)", a) if not a.startswith("--") else None  # -p DIR, -dp DIR, -pDIR
+        if short and (short.group(2) or (i + 1 < len(tok) and not tok[i + 1].startswith("-"))):
+            if short.group(2):
+                base = short.group(2)
+            else:
+                base, i = tok[i + 1], i + 1
+            base = os.path.expanduser(base) if base.startswith("~/") else base  # the shell expands ~ in its own word
+            if "t" in short.group(1):
+                base = base or tmp
+        elif a == "--tmpdir" and i + 1 < len(tok) and not tok[i + 1].startswith("-"):
             base, i = tok[i + 1], i + 1
+            base = os.path.expanduser(base) if base.startswith("~/") else base
         elif a.startswith("--tmpdir="):
             base = a.split("=", 1)[1] or tmp
-        elif a in ("-t", "--tmpdir"):
+        elif a in ("--tmpdir",) or re.fullmatch(r"-[dqu]*t[dqu]*", a):
             base = base or tmp
         elif not a.startswith("-"):
             template = a
@@ -75,6 +86,19 @@ def mktemp_path(args, env=None):
     if "/" in template:
         return template
     return os.path.join(base, template) if base else template  # no folder given: relative to the cwd
+
+
+def scratch_glob(word, is_scratch):
+    """True for a loop word like ~/tmp/rev.* whose every match is inside scratch space: an absolute (or ~/) path,
+    no variables, braces or `..`, and no glob that could match `.` or `..` (one in a part starting with a dot, or a
+    [set])."""
+    w = word.strip("\"'")
+    w = os.path.expanduser(w) if w.startswith("~/") and word[:1] not in "\"'" else w
+    if not w.startswith("/") or re.search(r"[$`{\[]", w) or ".." in w:
+        return False
+    if any(_GLOB.search(part) and part.startswith(".") for part in w.split("/")):
+        return False
+    return is_scratch(w)
 
 
 def _flatten(text):
@@ -103,7 +127,7 @@ class Shell:
             self.sites.setdefault(m.group(1), []).append((m.start(1), end, kind, text, top))
         for m in _FOR.finditer(cmd):
             words = m.group(2).split()
-            if any(re.search(r"[$`*?\[{]", w) for w in words):
+            if any(re.search(r"[$`*?\[{]", w) and not scratch_glob(w, is_scratch) for w in words):
                 self.unknown.add(m.group(1))
             for w in words:
                 self.sites.setdefault(m.group(1), []).append((m.start(), m.end(), "text", w.strip("\"'"), False))
@@ -247,7 +271,7 @@ class Shell:
         for r in roots:
             v = self.judge(r, at, cwd, sure)
             if v == HARD and "$" not in r and self.judge(r.rstrip("/") + "/x", at, cwd, sure) == OK:
-                v = SOFT
+                v = OK if spares_root(expr, r) else SOFT
             verdicts.append(v)
         return max(verdicts)
 
@@ -271,6 +295,24 @@ class Shell:
 
 
 _PY_CALL = re.compile(r"(shutil\.rmtree|os\.(?:remove|unlink|rmdir|removedirs))\(|\.(unlink|rmdir)\(")
+
+
+def spares_root(expr, root):
+    """True when a find expression can't match its starting folder itself: -mindepth 1 or more, or (with no -o, !,
+    -not or parentheses to undo it) a -name / -iname pattern the folder's own name doesn't fit."""
+    if "-mindepth" in expr:
+        k = expr.index("-mindepth")
+        if k + 1 < len(expr) and expr[k + 1].isdigit() and int(expr[k + 1]) >= 1:
+            return True
+    if any(t in ("-o", "-or", "!", "-not", "(", "\\(", ",") for t in expr):
+        return False
+    base = os.path.basename(os.path.normpath(os.path.expanduser(root)))
+    for k, t in enumerate(expr[:-1]):
+        if t == "-name" and not fnmatch.fnmatchcase(base, expr[k + 1]):
+            return True
+        if t == "-iname" and not fnmatch.fnmatchcase(base.lower(), expr[k + 1].lower()):
+            return True
+    return False
 
 
 def script_deletes(cmd, is_scratch, env=None):

@@ -320,6 +320,17 @@ def test_scratch_deletes(monkeypatch):
         "python3 -c \"import os; os.remove('/home/u/tmp/a.txt')\"",
         "python3 - <<'EOF'\nimport tempfile, shutil\nd = tempfile.mkdtemp()\nshutil.rmtree(d)\nEOF",
         "python3 -c \"from pathlib import Path; Path('/tmp/a').unlink()\"",
+        # anything inside a temp folder, however the command reaches it (the user's rule in auto mode)
+        "find ~/tmp -name 'bought-*' -delete",  # the folder itself is a root, but its name doesn't fit
+        "find ~/tmp -mindepth 1 -mtime +3 -delete",
+        "find ~/tmp -maxdepth 1 -name 'rev.*' -exec rm -rf {} +",
+        'D=$(mktemp -d -p ~/tmp); rm -rf "$D"',
+        "D=$(mktemp -dp ~/tmp); rm -rf $D",
+        "D=$(mktemp -d -p/tmp); rm -rf $D",
+        'for d in ~/tmp/rev.*; do rm -rf "$d"; done',
+        "cd /tmp; rm -rf build",  # a cd into a temp folder itself doesn't fail
+        "cd /tmp\nrm -rf build",
+        "sleep 1 & rm -rf /tmp/x",
     ]
     for c in ALLOW:
         check(f"scratch delete allowed: {c!r}", bash(c) is None, str(bash(c)))
@@ -328,12 +339,21 @@ def test_scratch_deletes(monkeypatch):
         "T=$(cat ~/tmp/current); rm -rf \"$T\"",
         "T=/home/u/tmp/r; cd $T; rm -rf build",  # if that cd failed, build is in the project
         "true && B=/tmp/x; rm -rf $B/sub",  # unset, that's /sub
-        "find ~/tmp -name 'bought-*' -delete",  # the scratch folder itself is a root
+        "find ~/tmp -name 't*' -delete",  # the folder itself (tmp) fits the pattern
+        "find ~/tmp \\( -name a -o -name b \\) -delete",
+        "true || cd /tmp; rm -rf build",  # that cd may not run
+        "cd /tmp/w; rm -rf build",  # a folder under it may not be there
     ]
     for c in MAYBE:
         check(f"goes to the checker: {c!r}", bash(c) == SOFT, str(bash(c)))
     ASK = [
         "rm -rf ~/tmp",  # the scratch folder itself
+        "cd /tmp & rm -rf /home/u/proj",  # a lone & ends the cd's command: the rm is judged on its own
+        "cd /tmp & rm -rf build",  # a cd in the background doesn't move this shell
+        "cd /tmp | rm -rf build",
+        'for d in ~/tmp/.*; do rm -rf "$d"; done',  # .* matches ..
+        'for d in ~/proj/*; do rm -rf "$d"; done',
+        "D=$(mktemp -d -p ~); rm -rf $D",
         "rm -rf /home/u/tmp/../x",
         "rm -rf ~/tmpx/a",
         'rm -rf "$B"',  # never set here
@@ -386,3 +406,26 @@ def test_scratch_dirs_trust_only_a_dedicated_tmpdir():
     for bad in ("/", "/home", "/home/u", "/home/u/", "/etc", "/usr", "/var", "relative/tmp", "/home/u/tmp/../.."):
         check(f"TMPDIR {bad!r} not trusted", sd({"TMPDIR": bad, "HOME": "/home/u"}) == ["/tmp"], str(sd({"TMPDIR": bad})))
     check("_tmp_only takes given dirs", agents._tmp_only(["/s/a"], scratch=["/s"]) and not agents._tmp_only(["/s"], scratch=["/s"]))
+
+
+@pytest.mark.linux_only
+def test_mktemp_folder_forms(monkeypatch):
+    import scratch
+    monkeypatch.setenv("HOME", "/home/u")
+    env = {"TMPDIR": "/home/u/tmp"}
+    assert scratch.mktemp_path("-d -p ~/tmp", env) == "/home/u/tmp/tmp.XXXXXXXXXX"
+    assert scratch.mktemp_path("-dp ~/tmp", env) == "/home/u/tmp/tmp.XXXXXXXXXX"
+    assert scratch.mktemp_path("-d -p/tmp", env) == "/tmp/tmp.XXXXXXXXXX"
+    assert scratch.mktemp_path("-d --tmpdir ~/tmp r.XXXX", env) == "/home/u/tmp/r.XXXX"
+    assert scratch.mktemp_path("-dt r.XXXX", env) == "/home/u/tmp/r.XXXX"
+    assert scratch.mktemp_path("-d", env) == "/home/u/tmp/tmp.XXXXXXXXXX"
+
+
+@pytest.mark.linux_only
+def test_the_checker_hears_the_temp_folder_rule(monkeypatch):
+    import default_prompts
+    monkeypatch.setenv("TMPDIR", "/home/u/tmp")
+    monkeypatch.setenv("HOME", "/home/u")
+    rule = agents.scratch_rule()
+    assert "/tmp, /home/u/tmp" in rule and "always fine" in rule
+    assert "$TMPDIR" in default_prompts.PROMPTS["step_check"]
